@@ -42,14 +42,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whh11.dqdlite.data.DqdApi
+import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
+import kotlinx.coroutines.async
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * 主队与关注中心（替代原假圈子）：
- * 聚合选中球队的精准关联比赛（按 teamId 或完整队名匹配）与官方搜索实时资讯流。
+ * 全赛季赛程 → 「近期赛程」列表：
+ * 先放最近 3 场已结束的比赛（由近到远，便于看近期战绩），再接未开始的比赛（由近到远）。
+ */
+private fun arrangeSchedule(raw: List<Match>): List<Match> {
+    if (raw.isEmpty()) return emptyList()
+    val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+    val valid = raw.filter { it.startPlay.isNotBlank() }
+    if (valid.isEmpty()) return raw
+    val past = valid.filter { it.startPlay <= now }.sortedByDescending { it.startPlay }
+    val future = valid.filter { it.startPlay > now }.sortedBy { it.startPlay }
+    return (past.take(3) + future).distinctBy { it.id }
+}
+
+/**
+ * 主队与关注中心：
+ * 赛程走球队维度全赛季接口（data/tab/new 只有 2~3 天赛程，主队常常一场都匹配不到），
+ * 资讯走官方多频道标题匹配 + 队名别名（官方搜索接口的 news 段已失效，恒为空）。
  */
 @Composable
 fun FollowTab(
@@ -60,9 +80,20 @@ fun FollowTab(
 ) {
     val followed by LocalStore.followedTeams.collectAsState()
     val primaryId by LocalStore.primaryTeamId.collectAsState()
+    val primaryIds by LocalStore.primaryTeamIds.collectAsState()
+    val pureMode by LocalStore.pureMode.collectAsState()
 
-    val sortedTeams = remember(followed, primaryId) {
-        followed.sortedByDescending { it.teamId == primaryId }
+    // 排序：第一主队 → 其他主队 → 普通关注（先按球队 ID 去重，避免同名重复标签）
+    val sortedTeams = remember(followed, primaryId, primaryIds) {
+        followed
+            .distinctBy { it.teamId.ifBlank { it.name } }
+            .sortedWith(
+                compareBy<FollowedTeam> { when {
+                    it.teamId == primaryId -> 0
+                    it.teamId in primaryIds -> 1
+                    else -> 2
+                } }
+            )
     }
     var selectedIdx by remember { mutableIntStateOf(0) }
     val currentTeam = sortedTeams.getOrNull(selectedIdx.coerceIn(0, (sortedTeams.size - 1).coerceAtLeast(0)))
@@ -70,19 +101,39 @@ fun FollowTab(
     var teamMatches by remember { mutableStateOf<List<Match>>(emptyList()) }
     var teamNews by remember { mutableStateOf<List<News>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var matchVisibleCount by remember { mutableIntStateOf(5) } // 近期赛程默认展示 5 场，点「更多」再展开 5 场
 
-    LaunchedEffect(currentTeam?.teamId, currentTeam?.name, scrollToTopTrigger) {
+    LaunchedEffect(currentTeam?.teamId, currentTeam?.name, scrollToTopTrigger, pureMode) {
         val t = currentTeam ?: return@LaunchedEffect
         loading = true
-        runCatching { DqdApi.matches(SportCategory.ALL) }.onSuccess { all ->
-            teamMatches = all.filter { m ->
+        matchVisibleCount = 5
+        val keywords = DqdApi.teamKeywords(t.name)
+        // 赛程与资讯互不依赖，并发拉取
+        val scheduleDeferred = async {
+            runCatching { DqdApi.teamSchedule(t.teamId) }.getOrElse { emptyList() }
+        }
+        val newsDeferred = async {
+            runCatching { DqdApi.relatedNews(keywords, pagesPerTab = 1) }.getOrElse { emptyList() }
+        }
+
+        val schedule = scheduleDeferred.await()
+        teamMatches = if (schedule.isNotEmpty()) {
+            arrangeSchedule(schedule)
+        } else {
+            // 兜底：球队 ID 缺失或赛程接口异常时，退回当日赛程里的同名/同 ID 比赛
+            val matchCategory = if (pureMode) SportCategory.SOCCER else SportCategory.ALL
+            val all = runCatching { DqdApi.matches(matchCategory) }.getOrElse { emptyList() }
+            all.filter { m ->
                 (t.teamId.isNotBlank() && (m.teamAId == t.teamId || m.teamBId == t.teamId)) ||
                     m.teamA == t.name || m.teamB == t.name
             }
         }
-        runCatching { DqdApi.search(t.name) }.onSuccess { sr ->
-            teamNews = sr.news
-        }
+
+        val news = newsDeferred.await()
+        val filtered = if (pureMode) DqdApi.onlySoccerNews(news) else news
+        teamNews = filtered
+            .distinctBy { if (it.id > 0) it.id.toString() else it.title }
+            .sortedByDescending { it.showTime }
         loading = false
     }
 
@@ -116,7 +167,8 @@ fun FollowTab(
                 ) {
                     itemsIndexed(sortedTeams) { idx, team ->
                         val active = team.teamId == currentTeam?.teamId && team.name == currentTeam.name
-                        val isPrimary = team.teamId == primaryId
+                        val isFirst = team.teamId == primaryId
+                        val isPrimaryTeam = team.teamId in primaryIds
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -125,11 +177,15 @@ fun FollowTab(
                                 .clickable { selectedIdx = idx }
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            if (isPrimary) {
+                            if (isFirst || isPrimaryTeam) {
                                 Icon(
                                     Icons.Rounded.Star,
-                                    contentDescription = "主队",
-                                    tint = if (active) Color(0xFFFFE066) else DqdColors.Amber,
+                                    contentDescription = if (isFirst) "第一主队" else "主队",
+                                    tint = when {
+                                        isFirst -> Color(0xFFFFE066)
+                                        isPrimaryTeam -> DqdColors.Amber
+                                        else -> Color.White
+                                    },
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
@@ -154,7 +210,7 @@ fun FollowTab(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 24.dp)
+            contentPadding = PaddingValues(bottom = 92.dp)
         ) {
             // 主队卡片操作条
             item(key = "team_header") {
@@ -175,20 +231,42 @@ fun FollowTab(
                             Text(currentTeam.leagueHint, color = DqdColors.TextTertiary, fontSize = 12.sp)
                         }
                     }
-                    val isPrimary = currentTeam.teamId == primaryId
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isPrimary) DqdColors.PrimaryContainer else DqdColors.SurfaceHigh)
-                            .clickable { LocalStore.setPrimaryTeam(currentTeam.teamId) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            if (isPrimary) "★ 我的主队" else "设为主队",
-                            color = if (isPrimary) DqdColors.Primary else DqdColors.TextSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    val isFirst = currentTeam.teamId == primaryId
+                    val isPrimaryTeam = currentTeam.teamId in primaryIds
+                    Column(horizontalAlignment = Alignment.End) {
+                        // 设为主队 / 取消主队
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isPrimaryTeam) DqdColors.PrimaryContainer else DqdColors.SurfaceHigh)
+                                .clickable { LocalStore.togglePrimaryTeam(currentTeam.teamId) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                if (isPrimaryTeam) "★ 已设主队" else "☆ 设为主队",
+                                color = if (isPrimaryTeam) DqdColors.Primary else DqdColors.TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        // 主队且非第一主队时，提供「设为第一主队」入口
+                        if (isPrimaryTeam && !isFirst) {
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(DqdColors.SurfaceHigh)
+                                    .clickable { LocalStore.setPrimaryTeam(currentTeam.teamId) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    "设为第一主队",
+                                    color = DqdColors.Amber,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -204,7 +282,8 @@ fun FollowTab(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                     )
                 }
-                itemsIndexed(teamMatches, key = { i, m -> "tm_${m.id}_$i" }) { _, m ->
+                val visibleMatches = teamMatches.take(matchVisibleCount)
+                itemsIndexed(visibleMatches, key = { i, m -> "tm_${m.id}_$i" }) { _, m ->
                     DqdMatchRow(match = m, onClick = { onOpenMatch(m.id) })
                     HorizontalDivider(
                         Modifier
@@ -213,6 +292,27 @@ fun FollowTab(
                         thickness = 0.5.dp,
                         color = DqdColors.Divider
                     )
+                }
+                if (matchVisibleCount < teamMatches.size) {
+                    item(key = "m_more") {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(DqdColors.SurfaceHigh)
+                                .clickable { matchVisibleCount = (matchVisibleCount + 5).coerceAtMost(teamMatches.size) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "更多赛程（还有 ${teamMatches.size - matchVisibleCount} 场）",
+                                color = DqdColors.Primary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
 

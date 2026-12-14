@@ -29,7 +29,16 @@ sealed class ContentBlock {
     data class Heading(val text: String) : ContentBlock()
     data class Paragraph(val text: String) : ContentBlock()
     data class Quote(val text: String) : ContentBlock()
-    data class Image(val url: String, val caption: String = "") : ContentBlock()
+    /**
+     * @param url     正文内联展示用的地址（官方 200x/720x 缩略图，体积小）
+     * @param caption 图注
+     * @param fullUrl 点击查看时加载的高清原图（官方 orig-src / data-gif-src）
+     */
+    data class Image(
+        val url: String,
+        val caption: String = "",
+        val fullUrl: String = url
+    ) : ContentBlock()
 }
 
 data class ArticleDetail(
@@ -64,10 +73,10 @@ data class CommentPage(
     val nextUrl: String?
 )
 
-enum class SportCategory(val label: String, val apiPath: String) {
-    ALL("全部", ""),
-    SOCCER("足球", "soccer"),
-    BASKETBALL("篮球", "basketball"),
+enum class SportCategory(val label: String, val apiPath: String, val cmpType: String = "") {
+    ALL("全部", "", ""),
+    SOCCER("足球", "soccer", "soccer"),
+    BASKETBALL("篮球", "basketball", "basketball"),
     ESPORTS("电竞", "esport"),
     TENNIS("网球", "tennis"),
     SPORTS("体坛", "sport")
@@ -118,7 +127,11 @@ data class Match(
         }
 
     val centreLabel: String
-        get() = if (hasScore) "$scoreA - $scoreB" else timeLabel.ifBlank { "VS" }
+        get() = when {
+            hasScore -> "$scoreA - $scoreB"
+            // 未开赛统一显示 VS，开球时间已在上方赛事行给出，避免同一个时间重复两次
+            else -> "VS"
+        }
 
     val stateLabel: String
         get() = when {
@@ -179,7 +192,8 @@ data class MatchDetail(
     val lineupB: List<LineupPlayer> = emptyList(),
     val subsA: List<LineupPlayer> = emptyList(),
     val subsB: List<LineupPlayer> = emptyList(),
-    val analysis: MatchAnalysis? = null
+    val analysis: MatchAnalysis? = null,
+    val reportArticleId: String = ""
 )
 
 data class AnalysisRecordItem(
@@ -312,7 +326,24 @@ data class StandingRow(
     val points: String,
     val groupTitle: String = "",
     val zoneColor: String? = null,
+    val zoneText: String = "",
     val rankDelta: Int? = null
+)
+
+/** 积分榜分区（欧冠区/亚冠区/降级区…），from/to 为 0 基行下标，含两端 */
+data class StandingZone(
+    val text: String,
+    val color: String,
+    val from: Int,
+    val to: Int,
+    val group: String = ""
+)
+
+/** 积分榜 = 行数据 + 分区图例 */
+data class StandingTable(
+    val rows: List<StandingRow> = emptyList(),
+    val zones: List<StandingZone> = emptyList(),
+    val note: String = ""
 )
 
 data class RankSubTab(
@@ -356,8 +387,13 @@ data class FollowedTeam(
     val teamId: String,
     val name: String,
     val logo: String? = null,
-    val leagueHint: String = ""
-)
+    val leagueHint: String = "",
+    val flag: String = ""
+) {
+    /** 首页图标显示内容：队徽优先，其次国旗 emoji */
+    val emblem: String? get() = logo.takeIf { !it.isNullOrBlank() }
+        ?: flag.takeIf { it.isNotBlank() }
+}
 
 data class SavedArticle(
     val id: Long,

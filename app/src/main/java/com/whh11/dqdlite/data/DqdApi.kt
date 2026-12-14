@@ -10,6 +10,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -46,6 +49,91 @@ object DqdApi {
         FeedTab(248, "体坛"),
         FeedTab(249, "电竞")
     )
+
+    /** 纯粹模式专属：仅保留足球栏目（头条保留，因头条本身以足球为主且客户端会二次过滤） */
+    val PURE_TAB_IDS = setOf(1, 253, 56, 3, 5, 4, 6, 12, 57, 55, 284)
+
+    /** 清理接口返回的 HTML 标签（如 <font color=#16ac3a>中国</font> → 中国） */
+    internal fun cleanText(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.replace(Regex("<[^>]+>"), "").trim()
+    }
+
+    /**
+     * 资讯分类归一：接口 category 通常为字符串（足球/篮球/体坛/电竞），
+     * 偶发布尔 false（置顶项），统一视为「未知」而非把它当分类名。
+     */
+    internal fun newsCategoryOf(o: JSONObject): String = when (val v = o.opt("category")) {
+        is String -> if (v == "false" || v == "null") "" else v
+        is JSONArray -> (0 until v.length())
+            .mapNotNull { v.optString(it).takeIf { s -> s.isNotBlank() && s != "false" } }
+            .firstOrNull() ?: ""
+        else -> ""
+    }
+
+    /** 纯粹模式：仅保留足球与未标注分类（置顶/未知）的资讯，剔除篮球/体坛/电竞 */
+    fun onlySoccerNews(items: List<News>): List<News> =
+        items.filter { it.category.isBlank() || it.category == "足球" }
+
+    /** 正文广告/推广插播行特征（战报类文章会反复插入赞助商口播句） */
+    private val AD_LINE_PATTERNS = listOf(
+        Regex("""^上?咪咕"""),
+        Regex("""咪咕(视频|体育|直播)"""),
+        Regex("""独家(看|播|转播)"""),
+        Regex("""^(下载|打开|安装)懂球帝"""),
+        Regex("""懂球帝\s*(APP|App|app|客户端|手机版)"""),
+        Regex("""扫码(下载|关注|看球)"""),
+        Regex("""^(广告|推广|赞助商?)\s*[:：]?\s*$"""),
+        Regex("""^赞助[:：]"""),
+        Regex("""^(点击|戳|马上)(下载|安装|领取)"""),
+        Regex("""(关注|添加).{0,4}(公众号|微信号)""")
+    )
+
+    internal fun isAdLine(text: String): Boolean =
+        text.isNotBlank() && AD_LINE_PATTERNS.any { it.containsMatchIn(text) }
+
+    /** 取 img 的最佳地址：官方 orig-src（原图）优先，其次 GIF 原图、data-original、data-src、src */
+    private fun imageSrcOf(img: org.jsoup.nodes.Element): String? = normalizeUrl(
+        img.attr("orig-src")
+            .ifBlank { img.attr("data-gif-src") }
+            .ifBlank { img.attr("data-original") }
+            .ifBlank { img.attr("data-src") }
+            .ifBlank { img.attr("src") }
+    )
+
+    /**
+     * 超宽矮图＝官方插播的广告横幅。
+     * 实测战报里的「剑南春 中国名酒 销售前三」是 1080×120（9:1），
+     * 而正常配图最宽的比分海报约 1:1、技术统计长图约 1:5（竖向），都不会命中。
+     * 注意：不能靠 URL 里的 watermark 参数判断——那是官方给所有出图打的队徽/Logo 水印。
+     */
+    private fun isBannerAdImage(img: org.jsoup.nodes.Element): Boolean {
+        val w = img.attr("data-width").toIntOrNull() ?: return false
+        val h = img.attr("data-height").toIntOrNull() ?: return false
+        if (h !in 1..240) return false
+        return w >= 600 && w.toFloat() / h >= 5f
+    }
+
+    /**
+     * 仅含 dongqiudi:// 客户端深链的短句（如「点击查看本场比赛详细数据>>」）。
+     * 原生正文不支持 scheme 跳转，保留只会变成无法点击的死链接。
+     */
+    private fun isDeepLinkOnly(el: org.jsoup.nodes.Element, text: String): Boolean {
+        if (text.length > 30 || el.select("img").isNotEmpty()) return false
+        val anchors = el.select("a[href]")
+        if (anchors.isEmpty()) return false
+        return anchors.all { it.attr("href").startsWith("dongqiudi://") }
+    }
+
+    /** 去掉标题上的冠名商前缀，如「剑南春丨皇马5-0奥萨苏纳」→「皇马5-0奥萨苏纳」 */
+    private val SPONSOR_PREFIX = Regex(
+        """^(剑南春|咪咕|东风日产|蒙牛|海信|中国人寿|洋河|泸州老窖|雪花|青岛啤酒|特步|红牛|百威|喜力|沃尔沃|比亚迪)\s*[丨｜|]\s*"""
+    )
+
+    internal fun stripSponsorPrefix(title: String): String {
+        val stripped = SPONSOR_PREFIX.replace(title, "").trim()
+        return if (stripped.length >= 6) stripped else title
+    }
 
     @Volatile
     private var cachedMenu: List<DataMenuGroup>? = null
@@ -87,9 +175,12 @@ object DqdApi {
                 o.optInt("has_video") == 1
 
             val authorObj = o.optJSONObject("author")
-            val author = authorObj?.optString("username")
-                ?: authorObj?.optString("name")
-                ?: o.optString("writer")
+            val author = listOf(
+                o.optString("author_name"),
+                authorObj?.optString("username").orEmpty(),
+                authorObj?.optString("name").orEmpty(),
+                o.optString("writer")
+            ).firstOrNull { it.isNotBlank() }.orEmpty()
 
             val rawUrl = o.optString("url")
             val schemeId = Regex("""article/(\d+)""").find(rawUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
@@ -103,7 +194,7 @@ object DqdApi {
                     id = resolvedId,
                     title = title,
                     thumb = normalizeUrl(o.optString("thumb")),
-                    category = o.optString("category"),
+                    category = newsCategoryOf(o),
                     subCategory = o.optString("secondary_category"),
                     comments = o.optInt("comments_total", 0),
                     showTime = showTime,
@@ -128,7 +219,7 @@ object DqdApi {
     internal fun parseArticleDetail(articleId: Long, json: String): ArticleDetail {
         val root = JSONObject(json)
         val d = root.optJSONObject("data") ?: throw IllegalStateException("文章数据为空")
-        val title = d.optString("title").trim()
+        val title = stripSponsorPrefix(d.optString("title").trim())
         val writer = d.optString("writer").ifBlank { d.optString("source") }.trim()
         val time = d.optString("time").trim()
         val thumb = normalizeUrl(d.optString("thumb"))
@@ -139,30 +230,59 @@ object DqdApi {
 
         if (htmlBody.isNotBlank()) {
             val doc = Jsoup.parseBodyFragment(htmlBody)
+            // 剔除正文内嵌的官方互动挂件（比分条/投票/广告位容器），它们在原生正文里只会留下空白占位
+            doc.select("div.playscoretop, script, iframe, div[class^=ad-], div[id^=ad_]").remove()
+
+            // 广告图预扫描：战报会在正文里反复插入同一张超宽横幅（如「剑南春 中国名酒」1080×120，单篇 4 次）
+            val imgRepeat = HashMap<String, Int>()
+            for (img in doc.select("img")) {
+                val key = imageSrcOf(img) ?: continue
+                imgRepeat[key] = (imgRepeat[key] ?: 0) + 1
+            }
+
             for (el in doc.body().children()) {
                 val tag = el.tagName().lowercase()
                 val imgs = el.select("img")
                 if (imgs.isNotEmpty()) {
                     for (img in imgs) {
-                        val src = normalizeUrl(
+                        // 内联用官方缩略图（200x/720x，加载快）；点击查看用 orig-src 高清原图
+                        val thumbUrl = normalizeUrl(
                             img.attr("data-original")
                                 .ifBlank { img.attr("data-src") }
                                 .ifBlank { img.attr("src") }
                         )
-                        if (!src.isNullOrBlank()) {
-                            images.add(src)
-                            val cap = img.attr("alt").trim()
-                            blocks.add(ContentBlock.Image(src, cap))
-                        }
+                        val fullUrl = normalizeUrl(
+                            img.attr("orig-src")
+                                .ifBlank { img.attr("data-gif-src") }
+                                .ifBlank { img.attr("data-original") }
+                                .ifBlank { img.attr("data-src") }
+                                .ifBlank { img.attr("src") }
+                        )
+                        val src = fullUrl ?: thumbUrl
+                        if (src.isNullOrBlank()) continue
+                        // 广告横幅：超宽矮图，或同一张图在正文里重复 3 次以上
+                        if (isBannerAdImage(img) || (imgRepeat[src] ?: 0) >= 3) continue
+                        // 同一张图只保留首次出现（战报「关键事件」与「精彩瞬间」会重复贴同一段 GIF）
+                        if (!images.add(src)) continue
+                        blocks.add(
+                            ContentBlock.Image(
+                                url = thumbUrl ?: src,
+                                caption = img.attr("alt").trim(),
+                                fullUrl = src
+                            )
+                        )
                     }
                 }
                 val text = el.text().trim()
-                if (text.isNotBlank()) {
-                    when (tag) {
-                        "h1", "h2", "h3", "h4" -> blocks.add(ContentBlock.Heading(text))
-                        "blockquote" -> blocks.add(ContentBlock.Quote(text))
-                        else -> blocks.add(ContentBlock.Paragraph(text))
-                    }
+                if (text.isBlank()) continue
+                // 广告/推广插播行（如战报中反复出现的「上咪咕独家看西甲」）
+                if (isAdLine(text)) continue
+                // 仅含 dongqiudi:// 客户端深链的导流句，原生页面无法跳转，直接丢弃
+                if (isDeepLinkOnly(el, text)) continue
+                when (tag) {
+                    "h1", "h2", "h3", "h4" -> blocks.add(ContentBlock.Heading(text))
+                    "blockquote" -> blocks.add(ContentBlock.Quote(text))
+                    else -> blocks.add(ContentBlock.Paragraph(text))
                 }
             }
             if (blocks.isEmpty()) {
@@ -266,16 +386,64 @@ object DqdApi {
         return CommentPage(hotList, normalList, total, next)
     }
 
-    /** 4. 赛程获取（支持全品类） */
+    /**
+     * 4. 赛程获取（支持全品类）。
+     * 数据源以官方移动端赛程页内嵌数据为主：它覆盖「前天～明天」（实测 113 场、含当日与次日未开始赛事），
+     * 而 `data/tab/new` 接口只到昨天（12-11~12-13），比赛页因此永远刷不到「即将进行」的比赛。
+     * 电竞/网球/体坛 网页端没有，仍走接口；两者合并去重。
+     */
     suspend fun matches(category: SportCategory = SportCategory.ALL): List<Match> = withContext(Dispatchers.IO) {
-        if (category == SportCategory.ALL) {
-            val html = runCatching { get("https://m.dongqiudi.com/match", ua = UA_ANDROID) }.getOrDefault("")
-            val parsed = parseMatchesFromHtml(html)
-            if (parsed.isNotEmpty()) return@withContext parsed
+        val webHtml = runCatching { get("https://m.dongqiudi.com/match", ua = UA_ANDROID) }.getOrDefault("")
+        val fromWeb = runCatching {
+            parseMatchesFromHtml(
+                webHtml,
+                onlyCmpType = category.cmpType.ifBlank { null },
+                categoryName = category.label
+            )
+        }.getOrDefault(emptyList())
+        val fromApi = runCatching {
+            val body = get("https://api.dongqiudi.com/data/tab/new/${category.apiPath.ifBlank { "soccer" }}")
+            parseMatchesFromJson(body, category.label)
+        }.getOrDefault(emptyList())
+        // 网页/默认接口只覆盖 3~4 天，未来一周的赛程要靠 start 参数分页补全
+        val aheadCats = if (category == SportCategory.ALL) listOf("soccer", "basketball") else listOf(category.apiPath.ifBlank { "soccer" })
+        val ahead = aheadCats.flatMap { path ->
+            runCatching { upcomingWeek(path, category.label) }.getOrDefault(emptyList())
         }
-        val apiPath = if (category == SportCategory.ALL) "soccer" else category.apiPath
-        val body = get("https://api.dongqiudi.com/data/tab/new/$apiPath")
-        parseMatchesFromJson(body, category.label)
+        (fromWeb + fromApi + ahead).distinctBy { it.id }.sortedByDescending { it.startPlay }
+    }
+
+    /**
+     * 拉取「明天起未来一周」的赛程。
+     * 官方 `data/tab/new/{sport}` 支持 `start=YYYY-MM-DD 00:00:00`（必须带时间，只给日期会被忽略），
+     * 单次返回约 4 天窗口；用返回的最晚日期继续推进，最多 3 次即可覆盖一周。
+     */
+    private suspend fun upcomingWeek(apiPath: String, categoryName: String, days: Int = 7): List<Match> {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
+        val out = ArrayList<Match>()
+        val cursor = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+        val limit = System.currentTimeMillis() + days * 86_400_000L
+        var guard = 0
+        while (cursor.timeInMillis <= limit && guard < 3) {
+            val start = fmt.format(cursor.time)
+            val body = runCatching {
+                get("https://api.dongqiudi.com/data/tab/new/$apiPath?start=${start}%2000:00:00")
+            }.getOrNull() ?: break
+            val parsed = parseMatchesFromJson(body, categoryName)
+            if (parsed.isEmpty()) break
+            out.addAll(parsed)
+            val maxDay = parsed.mapNotNull { m ->
+                runCatching { fmt.parse(m.dateGroup) }.getOrNull()
+            }.maxOrNull() ?: break
+            val next = Calendar.getInstance().apply {
+                timeInMillis = maxDay.time
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+            if (next.timeInMillis <= cursor.timeInMillis) break
+            cursor.timeInMillis = next.timeInMillis
+            guard++
+        }
+        return out
     }
 
     internal fun parseMatchesFromJson(json: String, categoryName: String): List<Match> {
@@ -289,7 +457,14 @@ object DqdApi {
         return out
     }
 
-    internal fun parseMatchesFromHtml(html: String): List<Match> {
+    /**
+     * @param onlyCmpType 只保留该品类（soccer/basketball）；null 表示全部
+     */
+    internal fun parseMatchesFromHtml(
+        html: String,
+        onlyCmpType: String? = null,
+        categoryName: String = "赛事"
+    ): List<Match> {
         val out = ArrayList<Match>()
         val key = "\"matchListStore\":{\"matchList\":["
         val startIdx = html.indexOf(key)
@@ -299,7 +474,11 @@ object DqdApi {
         val arr = runCatching { JSONArray(jsonArrayStr) }.getOrNull() ?: return out
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            parseMatchObject(o, "赛事")?.let { out.add(it) }
+            if (onlyCmpType != null) {
+                val ct = o.optString("cmp_type")
+                if (ct.isNotBlank() && ct != onlyCmpType) continue
+            }
+            parseMatchObject(o, categoryName)?.let { out.add(it) }
         }
         return out
     }
@@ -381,6 +560,8 @@ object DqdApi {
         val status = matchObj.optString("status")
         val period = matchObj.optString("minute").ifBlank { matchObj.optString("period") }
         val startTime = matchObj.optString("start_play")
+        // 官方战报文章 ID：situation 接口 match.live.match_article_id 对应网页版「懂球帝报道」
+        val reportArticleId = matchObj.optJSONObject("live")?.optString("match_article_id").orEmpty()
 
         // 解析事件时间轴
         val events = ArrayList<MatchEvent>()
@@ -511,7 +692,8 @@ object DqdApi {
             lineupB = lineupB,
             subsA = subsA,
             subsB = subsB,
-            analysis = analysis
+            analysis = analysis,
+            reportArticleId = reportArticleId
         )
     }
 
@@ -667,22 +849,41 @@ object DqdApi {
         return out
     }
 
-    /** 7. 官方积分榜 */
-    suspend fun standings(url: String): List<StandingRow> = withContext(Dispatchers.IO) {
-        if (url.isBlank()) return@withContext emptyList()
+    /** 7. 官方积分榜（含欧冠区/亚冠区/降级区等分区） */
+    suspend fun standings(url: String): StandingTable = withContext(Dispatchers.IO) {
+        if (url.isBlank()) return@withContext StandingTable()
         val body = get(url)
         parseStandings(body)
     }
 
-    internal fun parseStandings(json: String): List<StandingRow> {
+    internal fun parseStandings(json: String): StandingTable {
         val out = ArrayList<StandingRow>()
-        val root = runCatching { JSONObject(json) }.getOrNull() ?: return out
-        val content = root.optJSONObject("content") ?: return out
-        val rounds = content.optJSONArray("rounds") ?: return out
+        val zones = LinkedHashMap<String, StandingZone>()
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return StandingTable()
+        val content = root.optJSONObject("content") ?: return StandingTable()
+        val note = content.optString("description").trim()
+        val rounds = content.optJSONArray("rounds") ?: return StandingTable()
         for (ri in 0 until rounds.length()) {
             val round = rounds.optJSONObject(ri) ?: continue
             val rc = round.optJSONObject("content") ?: continue
             val groupName = if (rounds.length() > 1) rc.optString("name") else ""
+
+            // 分区描述：desc[].from/to 是 0 基行下标（含两端），颜色为官方色带色
+            val zoneList = ArrayList<StandingZone>()
+            rc.optJSONArray("desc")?.let { arr ->
+                for (k in 0 until arr.length()) {
+                    val z = arr.optJSONObject(k) ?: continue
+                    val text = z.optString("text").trim()
+                    val color = z.optString("color").trim()
+                    val from = z.optInt("from", -1)
+                    val to = z.optInt("to", -1)
+                    if (text.isBlank() || from < 0 || to < from) continue
+                    val zone = StandingZone(text, color, from, to, groupName)
+                    zoneList.add(zone)
+                    zones[zone.text + "|" + zone.color] = zone
+                }
+            }
+
             val data = rc.optJSONArray("data") ?: continue
             for (i in 0 until data.length()) {
                 val o = data.optJSONObject(i) ?: continue
@@ -690,6 +891,9 @@ object DqdApi {
                 if (name.isBlank()) continue
                 val rank = o.optInt("rank", i + 1).let { if (it <= 0) i + 1 else it }
                 val lastRank = o.optInt("last_rank", 0)
+                val zone = zoneList.firstOrNull { i >= it.from && i <= it.to }
+                val rowColor = zone?.color?.takeIf { it.startsWith("#") }
+                    ?: o.optString("color").takeIf { it.startsWith("#") }
                 out.add(
                     StandingRow(
                         rank = rank,
@@ -704,13 +908,14 @@ object DqdApi {
                         goalsAgainst = o.optString("goals_against", "0"),
                         points = o.optString("points", "0"),
                         groupTitle = groupName,
-                        zoneColor = o.optString("color").takeIf { it.startsWith("#") },
+                        zoneColor = rowColor,
+                        zoneText = zone?.text.orEmpty(),
                         rankDelta = if (lastRank > 0) lastRank - rank else null
                     )
                 )
             }
         }
-        return out
+        return StandingTable(out, zones.values.toList(), note)
     }
 
     /** 8. 官方球员榜子维度（射手榜、助攻榜、黄牌、传球等动态拉取） */
@@ -984,14 +1189,20 @@ object DqdApi {
         )
     }
 
-    /** 12. 球队/球员关联新闻精准聚合（并发拉取官方频道多页并按名称及常见别名匹配） */
-    suspend fun relatedNews(keywords: List<String>, extraTabIds: List<Int> = listOf(1, 253, 3, 5, 4, 6)): List<News> = coroutineScope {
+    /** 12. 球队/球员关联新闻精准聚合（并发拉取官方频道多页并按名称及常见别名匹配，按真实发布时间由新到旧排序） */
+    suspend fun relatedNews(
+        keywords: List<String>,
+        extraTabIds: List<Int> = listOf(1, 253, 3, 5, 4, 6),
+        pagesPerTab: Int = 2
+    ): List<News> = coroutineScope {
         val cleanKeys = keywords.map { it.trim() }.filter { it.length >= 2 }.distinct()
         if (cleanKeys.isEmpty()) return@coroutineScope emptyList()
         val pages = extraTabIds.distinct().take(6).map { tid ->
             async(Dispatchers.IO) {
                 val p1 = runCatching { news(tid) }.getOrNull()
-                val p2 = p1?.nextUrl?.let { next -> runCatching { news(tid, next) }.getOrNull() }
+                val p2 = if (pagesPerTab > 1) {
+                    p1?.nextUrl?.let { next -> runCatching { news(tid, next) }.getOrNull() }
+                } else null
                 (p1?.items.orEmpty() + p2?.items.orEmpty())
             }
         }.flatMap { it.await() }
@@ -1002,8 +1213,112 @@ object DqdApi {
                     item.title.contains(kw, ignoreCase = true) || item.subCategory.contains(kw, ignoreCase = true)
                 }
             }
-            .sortedByDescending { it.sortTimestamp }
+            .sortedByDescending { it.showTime }
             .take(30)
+    }
+
+    /**
+     * 队名 → 资讯检索关键词。
+     * 官方正文普遍使用简称（「巴塞罗那」写成「巴萨」，「皇家马德里」写成「皇马」），
+     * 只按全名匹配会大面积漏召回，因此补充常见别名。
+     */
+    private val TEAM_ALIASES: Map<String, List<String>> = mapOf(
+        "巴塞罗那" to listOf("巴萨"),
+        "皇家马德里" to listOf("皇马"),
+        "马德里竞技" to listOf("马竞"),
+        "曼彻斯特城" to listOf("曼城"),
+        "曼彻斯特联" to listOf("曼联"),
+        "托特纳姆热刺" to listOf("热刺"),
+        "纽卡斯尔联" to listOf("纽卡", "纽卡斯尔"),
+        "西汉姆联" to listOf("西汉姆"),
+        "拜仁慕尼黑" to listOf("拜仁"),
+        "多特蒙德" to listOf("多特"),
+        "勒沃库森" to listOf("药厂"),
+        "莱比锡红牛" to listOf("莱比锡"),
+        "门兴格拉德巴赫" to listOf("门兴"),
+        "尤文图斯" to listOf("尤文"),
+        "国际米兰" to listOf("国米"),
+        "AC米兰" to listOf("米兰"),
+        "巴黎圣日耳曼" to listOf("巴黎", "大巴黎"),
+        "阿森纳" to listOf("枪手"),
+        "利物浦" to listOf("红军"),
+        "中国" to listOf("国足", "中国队"),
+        "上海申花" to listOf("申花"),
+        "北京国安" to listOf("国安"),
+        "山东泰山" to listOf("泰山"),
+        "上海海港" to listOf("海港"),
+        "成都蓉城" to listOf("蓉城"),
+        "阿斯顿维拉" to listOf("维拉"),
+        "皇家社会" to listOf("皇社"),
+        "毕尔巴鄂竞技" to listOf("毕尔巴鄂"),
+        "那不勒斯" to listOf("拿坡里")
+    )
+
+    /** 别名双向索引：全名和简称都能查到同一组关键词（默认主队里存的可能就是「曼城」这种简称） */
+    private val TEAM_ALIAS_INDEX: Map<String, List<String>> = run {
+        val idx = HashMap<String, List<String>>()
+        for ((full, aliases) in TEAM_ALIASES) {
+            val group = (listOf(full) + aliases).distinct()
+            for (name in group) {
+                idx[name] = group.filter { it != name }
+            }
+        }
+        idx
+    }
+
+    /** 生成某支球队的资讯检索关键词集合（名称本身 + 别名 + 去后缀短名） */
+    fun teamKeywords(name: String): List<String> {
+        val n = cleanText(name)
+        if (n.isBlank()) return emptyList()
+        val out = LinkedHashSet<String>()
+        out.add(n)
+        TEAM_ALIAS_INDEX[n]?.let { out.addAll(it) }
+        val short = n.replace("足球俱乐部", "").replace("俱乐部", "").removeSuffix("队").trim()
+        if (short.length >= 2 && short != n) out.add(short)
+        return out.filter { it.length >= 2 }.distinct()
+    }
+
+    /**
+     * 官方球队全赛季赛程（关注页「近期赛程」数据源）。
+     * data/tab/new 只返回 2~3 天的赛程，主队往往一场都匹配不到，必须走球队维度接口。
+     */
+    suspend fun teamSchedule(teamId: String): List<Match> = withContext(Dispatchers.IO) {
+        if (teamId.isBlank()) return@withContext emptyList()
+        val body = runCatching {
+            get("https://sport-data.dongqiudi.com/soccer/biz/dqd/team/schedule/$teamId?app=dqd&version=0")
+        }.getOrNull() ?: return@withContext emptyList()
+        parseTeamSchedule(body)
+    }
+
+    internal fun parseTeamSchedule(json: String): List<Match> {
+        val out = ArrayList<Match>()
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return out
+        val arr = root.optJSONArray("data") ?: root.optJSONArray("list") ?: return out
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            parseMatchObject(o, o.optString("competition_name").ifBlank { "赛事" })?.let { out.add(it) }
+        }
+        return out.distinctBy { it.id }
+    }
+
+    /**
+     * 用官方 sport-data 接口批量刷新球队队徽（旧 sd.qunliao.info 路径大量失效）。
+     * 返回 teamId -> 有效 logo URL，仅供存在的球队更新。
+     */
+    suspend fun refreshTeamLogos(teamIds: List<String>): Map<String, String> = withContext(Dispatchers.IO) {
+        if (teamIds.isEmpty()) return@withContext emptyMap()
+        val out = HashMap<String, String>()
+        for (id in teamIds.distinct().take(20)) {
+            if (id.isBlank()) continue
+            val body = runCatching { get("https://sport-data.dongqiudi.com/soccer/biz/dqd/team/detail/$id") }.getOrNull()
+                ?: continue
+            val logo = runCatching {
+                JSONObject(body).optJSONObject("base_info")?.optString("team_logo").orEmpty()
+            }.getOrDefault("")
+            val normalized = normalizeUrl(logo)
+            if (!normalized.isNullOrBlank()) out[id] = normalized
+        }
+        out
     }
 
     /** 13. 全局官方搜索（替代报错 567 的 PC 网页搜索） */
@@ -1024,13 +1339,13 @@ object DqdApi {
         if (tArr != null) {
             for (i in 0 until tArr.length()) {
                 val o = tArr.optJSONObject(i) ?: continue
-                val name = o.optString("team_name").trim()
+                val name = cleanText(o.optString("team_name"))
                 if (name.isBlank()) continue
                 teams.add(
                     SearchTeam(
                         teamId = o.optString("team_id"),
                         name = name,
-                        enName = o.optString("team_en_name"),
+                        enName = cleanText(o.optString("team_en_name")),
                         logo = normalizeUrl(o.optString("team_img"))
                     )
                 )
@@ -1042,13 +1357,13 @@ object DqdApi {
         if (pArr != null) {
             for (i in 0 until pArr.length()) {
                 val o = pArr.optJSONObject(i) ?: continue
-                val name = o.optString("person_name").ifBlank { o.optString("name") }.trim()
+                val name = cleanText(o.optString("person_name").ifBlank { o.optString("name") })
                 if (name.isBlank()) continue
                 players.add(
                     SearchPlayer(
                         playerId = o.optString("person_id"),
                         name = name,
-                        teamName = o.optString("team_name"),
+                        teamName = cleanText(o.optString("team_name")),
                         logo = normalizeUrl(o.optString("person_img").ifBlank { o.optString("person_logo") })
                     )
                 )
@@ -1067,7 +1382,7 @@ object DqdApi {
                         id = o.optLong("id", 0L),
                         title = title,
                         thumb = normalizeUrl(o.optString("thumb")),
-                        category = o.optString("category"),
+                        category = newsCategoryOf(o),
                         subCategory = "",
                         comments = o.optInt("comments_total", 0),
                         showTime = o.optLong("show_time", 0L),

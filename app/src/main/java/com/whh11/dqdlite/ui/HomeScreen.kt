@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -56,13 +57,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.R
 import com.whh11.dqdlite.data.DqdApi
+import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
 import kotlinx.coroutines.launch
@@ -76,8 +80,18 @@ fun NewsHomeTab(
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val tabs = DqdApi.TABS
+    val pureMode by LocalStore.pureMode.collectAsState()
+    val primaryId by LocalStore.primaryTeamId.collectAsState()
+    val followedTeams by LocalStore.followedTeams.collectAsState()
+    val primaryTeam by remember(primaryId, followedTeams) {
+        derivedStateOf { followedTeams.firstOrNull { it.teamId == primaryId } }
+    }
+    val tabs = remember(pureMode) {
+        if (pureMode) DqdApi.TABS.filter { it.id in DqdApi.PURE_TAB_IDS } else DqdApi.TABS
+    }
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    // 纯粹模式会移除篮球/体坛/电竞栏目，防止保存的旧索引越界
+    val safeTabIndex = tabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
     var items by remember { mutableStateOf<List<News>>(emptyList()) }
     var nextUrl by remember { mutableStateOf<String?>(null) }
     var focusMatches by remember { mutableStateOf<List<Match>>(emptyList()) }
@@ -98,14 +112,14 @@ fun NewsHomeTab(
     suspend fun loadInitial(isRefresh: Boolean = false) {
         if (isRefresh) refreshing = true else loading = true
         error = null
-        runCatching { DqdApi.news(tabs[tabIndex].id) }
+        runCatching { DqdApi.news(tabs[safeTabIndex].id) }
             .onSuccess { page ->
-                items = page.items
+                items = if (pureMode) DqdApi.onlySoccerNews(page.items) else page.items
                 nextUrl = page.nextUrl
             }
             .onFailure { error = it.message ?: "网络连接异常" }
-        if (tabIndex == 0 && (focusMatches.isEmpty() || isRefresh)) {
-            runCatching { DqdApi.matches(SportCategory.ALL) }
+        if (safeTabIndex == 0 && (focusMatches.isEmpty() || isRefresh)) {
+            runCatching { DqdApi.matches(if (pureMode) SportCategory.SOCCER else SportCategory.ALL) }
                 .onSuccess { list ->
                     focusMatches = list.sortedByDescending { if (it.isLive) 2 else if (!it.isPlayed) 1 else 0 }.take(8)
                 }
@@ -118,17 +132,32 @@ fun NewsHomeTab(
         val next = nextUrl ?: return
         if (loadingMore) return
         loadingMore = true
-        runCatching { DqdApi.news(tabs[tabIndex].id, nextUrl = next) }
-            .onSuccess { page ->
-                val seen = items.map { it.id }.toHashSet()
-                val appended = page.items.filter { it.id == 0L || it.id !in seen }
-                items = items + appended
-                nextUrl = if (appended.isEmpty()) null else page.nextUrl
-            }
-        loadingMore = false
+        try {
+            runCatching { DqdApi.news(tabs[safeTabIndex].id, nextUrl = next) }
+                .onSuccess { page ->
+                    val seen = items.map { it.id }.toHashSet()
+                    val incoming = if (pureMode) DqdApi.onlySoccerNews(page.items) else page.items
+                    val appended = incoming.filter { it.id == 0L || it.id !in seen }
+                    if (appended.isNotEmpty()) items = items + appended
+                    // 即使本页全是重复/被过滤内容，也推进到下一页，避免误判「到底」；
+                    // 仅当接口不再给出 next 时才真正停止。
+                    nextUrl = page.nextUrl
+                }
+                .onFailure {
+                    // 网络抖动不应永久掐断分页：保留 nextUrl，下次触底可重试
+                }
+        } finally {
+            loadingMore = false
+        }
     }
 
-    LaunchedEffect(tabIndex) {
+    LaunchedEffect(pureMode) {
+        // 切换模式可能移除当前栏目，归零索引并清空焦点赛事以避免残留非足球数据
+        if (tabIndex >= tabs.size) tabIndex = 0
+        focusMatches = emptyList()
+    }
+
+    LaunchedEffect(safeTabIndex, pureMode) {
         items = emptyList()
         nextUrl = null
         loadInitial(isRefresh = false)
@@ -141,16 +170,22 @@ fun NewsHomeTab(
         }
     }
 
-    // 触底自动加载下一页
+    // 触底自动加载下一页。
+    // 注意：不要在 derivedStateOf 里读 loadingMore —— loadMore 会修改它，
+    // 导致 shouldLoadMore 反转、LaunchedEffect 被取消、加载协程中断在 loadingMore=true，
+    // 表现为「底部菊花一直转却刷不出」。防重入交给 loadMore 内部的 if (loadingMore) return。
     val shouldLoadMore by remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 5 && lastVisible >= total - 4 && nextUrl != null && !loadingMore
+            total > 2 && lastVisible >= total - 3 && nextUrl != null
         }
     }
     LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore) loadMore()
+        if (shouldLoadMore) {
+            // 用独立协程：即使后续重组使 shouldLoadMore 失效，也不取消进行中的加载
+            scope.launch { loadMore() }
+        }
     }
 
     Column(
@@ -172,20 +207,43 @@ fun NewsHomeTab(
                     .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Image(
-                    painter = painterResource(R.drawable.ic_brand),
-                    contentDescription = "懂球帝",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
+                // 第一主队标识：队徽优先，其次国旗，无主队回退官方图标
+                val teamLogo = primaryTeam?.logo?.takeIf { it.isNotBlank() }
+                val teamFlag = primaryTeam?.flag?.takeIf { it.isNotBlank() }
+                Box(
+                    Modifier
                         .size(28.dp)
                         .clip(RoundedCornerShape(7.dp))
-                )
+                        .background(DqdColors.SurfaceHigh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        teamLogo != null -> AsyncImage(
+                            model = teamLogo,
+                            contentDescription = "第一主队队徽",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        teamFlag != null -> Text(
+                            teamFlag,
+                            fontSize = 20.sp,
+                            textAlign = TextAlign.Center
+                        )
+                        else -> Image(
+                            painter = painterResource(R.drawable.ic_brand),
+                            contentDescription = "懂球帝",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
                 Spacer(Modifier.width(9.dp))
                 Text(
-                    "懂球帝",
+                    primaryTeam?.name ?: "懂球帝",
                     color = DqdColors.TextPrimary,
-                    fontSize = 20.sp,
+                    fontSize = if (primaryTeam != null) 17.sp else 20.sp,
                     fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
                     letterSpacing = (-0.3).sp
                 )
                 Spacer(Modifier.weight(1f))
@@ -210,7 +268,7 @@ fun NewsHomeTab(
                 horizontalArrangement = Arrangement.spacedBy(20.dp)
             ) {
                 itemsIndexed(tabs) { idx, t ->
-                    val active = idx == tabIndex
+                    val active = idx == safeTabIndex
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
@@ -247,8 +305,8 @@ fun NewsHomeTab(
                 error != null && items.isEmpty() -> ErrorRetryBox(error!!, onRetry = { scope.launch { loadInitial() } })
                 items.isEmpty() -> EmptyBox("该栏目暂无资讯")
                 else -> {
-                    val bannerItems = remember(items, tabIndex) {
-                        if (tabIndex == 0) items.filter { !it.thumb.isNullOrBlank() }.take(4) else emptyList()
+                    val bannerItems = remember(items, safeTabIndex) {
+                        if (safeTabIndex == 0) items.filter { !it.thumb.isNullOrBlank() }.take(4) else emptyList()
                     }
                     val bannerIds = remember(bannerItems) { bannerItems.map { it.id }.toHashSet() }
                     val feedItems = remember(items, bannerIds) {
@@ -258,7 +316,7 @@ fun NewsHomeTab(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 16.dp)
+                        contentPadding = PaddingValues(bottom = 92.dp)
                     ) {
                         // 1. 头条焦点大图轮播
                         if (bannerItems.isNotEmpty()) {
@@ -268,7 +326,7 @@ fun NewsHomeTab(
                         }
 
                         // 2. 今日焦点战实时横卡（参考 hupuX & 懂球帝头条）
-                        if (tabIndex == 0 && focusMatches.isNotEmpty()) {
+                        if (safeTabIndex == 0 && focusMatches.isNotEmpty()) {
                             item(key = "score_strip") {
                                 FocusMatchStrip(focusMatches, onOpenMatch)
                             }

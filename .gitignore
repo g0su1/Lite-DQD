@@ -10,3 +10,7 @@
 .cxx
 *.apk
 *.aab
+.kotlin/
+*.keystore
+*.jks
+local.properties

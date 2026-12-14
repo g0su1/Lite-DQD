@@ -7,6 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,8 +22,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -43,6 +53,7 @@ import com.whh11.dqdlite.ui.ProfileSettingsScreen
 import com.whh11.dqdlite.ui.SearchScreen
 import com.whh11.dqdlite.ui.TeamDetailScreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.net.URLDecoder
 import java.net.URLEncoder
 
@@ -52,6 +63,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         LocalStore.init(this)
+        // 注意：不要用 sport-data 的 team/detail 刷新队徽——那套 teamId 与客户端
+        // api.dongqiudi.com 的 id 不是同一编码（50001750 在 sport-data 是斯洛文尼亚，
+        // 客户端里却是巴塞罗那），会把正确队徽覆盖成别的队。默认队徽已内置正确 URL。
         setContent {
             DqdTheme {
                 DqdAppRoot()
@@ -82,6 +96,27 @@ private fun DqdAppRoot() {
         }
     }
 
+    // 底栏随列表滑动收起/弹回：手指上滑（往后翻内容）缩回底边，下滑（回看）弹回原位
+    var barHidden by remember { mutableStateOf(false) }
+    val barShift by animateFloatAsState(
+        targetValue = if (barHidden) 1f else 0f,
+        animationSpec = tween(durationMillis = 240),
+        label = "bottomBarShift"
+    )
+    val barHideDistancePx = with(LocalDensity.current) { 130.dp.toPx() }
+    // 切换页面时让底栏回到原位，避免在别的页面里「消失」
+    LaunchedEffect(currentTab) { barHidden = false }
+
+    val bottomBarScrollConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -6f) barHidden = true
+                else if (available.y > 6f) barHidden = false
+                return Offset.Zero
+            }
+        }
+    }
+
     NavHost(navController = navController, startDestination = "main") {
         composable("main") {
             BackHandler {
@@ -97,26 +132,13 @@ private fun DqdAppRoot() {
 
             Scaffold(
                 containerColor = DqdColors.Bg,
-                contentWindowInsets = WindowInsets(0),
-                bottomBar = {
-                    DqdBottomBar(
-                        selectedIndex = currentTab,
-                        onSelect = { currentTab = it },
-                        onReselect = { idx ->
-                            when (idx) {
-                                0 -> homeScrollTrigger++
-                                1 -> matchScrollTrigger++
-                                2 -> followScrollTrigger++
-                                else -> dataScrollTrigger++
-                            }
-                        }
-                    )
-                }
-            ) { innerPadding ->
+                contentWindowInsets = WindowInsets(0)
+            ) { _ ->
+                // 底栏不再占位，改为叠在内容之上：列表可以滚到胶囊下方透出来
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .padding(bottom = innerPadding.calculateBottomPadding())
+                        .nestedScroll(bottomBarScrollConnection)
                 ) {
                     when (currentTab) {
                         0 -> NewsHomeTab(
@@ -160,6 +182,22 @@ private fun DqdAppRoot() {
                             }
                         )
                     }
+
+                    DqdBottomBar(
+                        selectedIndex = currentTab,
+                        onSelect = { currentTab = it },
+                        onReselect = { idx ->
+                            when (idx) {
+                                0 -> homeScrollTrigger++
+                                1 -> matchScrollTrigger++
+                                2 -> followScrollTrigger++
+                                else -> dataScrollTrigger++
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .graphicsLayer { translationY = barShift * barHideDistancePx }
+                    )
                 }
             }
         }
@@ -190,6 +228,7 @@ private fun DqdAppRoot() {
                 matchId = id,
                 onBack = { navController.popBackStack() },
                 onOpenWeb = { url, t -> navController.navigate("web?url=${enc(url)}&title=${enc(t)}") },
+                onOpenArticle = { aid, title -> navController.navigate("article/$aid?title=${enc(title)}") },
                 onOpenTeam = { tid, name -> navController.navigate("team/$tid?name=${enc(name)}") },
                 onOpenPlayer = { pid, name -> navController.navigate("player/$pid?name=${enc(name)}") }
             )

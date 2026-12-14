@@ -12,22 +12,35 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,9 +61,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.data.DqdApi
+import com.whh11.dqdlite.data.LeagueTier
+import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
 import com.whh11.dqdlite.data.SportCategory
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -57,14 +77,52 @@ fun MatchTab(
     scrollToTopTrigger: Int,
     onOpenMatch: (String) -> Unit
 ) {
-    val categories = SportCategory.entries
+    val pureMode by LocalStore.pureMode.collectAsState()
+    // 纯粹模式只保留足球分类，隐藏其他项目切换入口
+    val categories = if (pureMode) listOf(SportCategory.SOCCER) else SportCategory.entries
     var selectedCatIndex by rememberSaveable { mutableIntStateOf(0) }
-    val currentCat = categories[selectedCatIndex]
+    val safeCatIndex = selectedCatIndex.coerceIn(0, (categories.size - 1).coerceAtLeast(0))
+    val currentCat = categories[safeCatIndex]
 
     var matches by remember { mutableStateOf<List<Match>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    // 只有「主队」加星；普通关注球队不加星。
+    // 匹配键同时收 teamId 与队名：部分赛事源的 teamId 编码与客户端搜索不一致，单靠 id 会漏。
+    val followed by LocalStore.followedTeams.collectAsState()
+    val primaryIds by LocalStore.primaryTeamIds.collectAsState()
+    val primaryKeySet = remember(primaryIds, followed) {
+        val ids = primaryIds.filter { it.isNotBlank() }.toSet()
+        val names = followed
+            .filter { it.teamId in ids || it.name in ids }
+            .map { it.name.trim() }
+            .filter { it.isNotBlank() }
+        ids + names
+    }
+
+    // 联赛筛选：被隐藏的赛事名（低级别/冷门）
+    val hiddenLeagues by LocalStore.hiddenLeagues.collectAsState()
+    var showFilter by remember { mutableStateOf(false) }
+
+    // 当前数据里出现过的赛事（按级别、场次排序），供筛选面板展示
+    val leagueStats = remember(matches) {
+        matches.groupBy { it.competition.ifBlank { "其他" } }
+            .map { (name, list) -> name to list.size }
+            .sortedWith(compareBy({ LeagueTier.tierOf(it.first) }, { -it.second }))
+    }
+
+    // 正序（由早到晚）：上方是已结束的历史，下方是即将进行的比赛；
+    // 未来只展示到今天之后 7 天（超过一周的赛程暂不铺开）
+    val orderedMatches = remember(matches, hiddenLeagues) {
+        matches
+            .filter { m -> (dayOffsetOf(m.dateGroup) ?: 0L) <= 7L }
+            .filter { m -> m.competition.isBlank() || m.competition !in hiddenLeagues }
+            .sortedWith(compareBy({ it.startPlay }, { it.id }))
+    }
+    val rows = remember(orderedMatches) { buildMatchRows(orderedMatches) }
+    val anchorIndex = remember(rows) { findAnchorIndex(rows) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -79,12 +137,25 @@ fun MatchTab(
         refreshing = false
     }
 
-    LaunchedEffect(selectedCatIndex) { load() }
+    LaunchedEffect(pureMode) { selectedCatIndex = 0 }
+    LaunchedEffect(safeCatIndex, pureMode) { load() }
+
+    // 首次进入/切换分类后，把「最新完赛」定位到屏幕中部：往上刷是之前的比赛，往下刷是即将进行的比赛
+    LaunchedEffect(anchorIndex, rows.size, safeCatIndex) {
+        if (rows.isEmpty() || anchorIndex < 0) return@LaunchedEffect
+        listState.scrollToItem(anchorIndex)
+        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+        listState.scrollBy(-viewport / 2f)
+    }
 
     LaunchedEffect(scrollToTopTrigger) {
         if (scrollToTopTrigger > 0) {
-            listState.animateScrollToItem(0)
             load(isRefresh = true)
+            if (anchorIndex >= 0) {
+                listState.scrollToItem(anchorIndex)
+                val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+                listState.scrollBy(-viewport / 2f)
+            }
         }
     }
 
@@ -100,37 +171,61 @@ fun MatchTab(
                 .background(DqdColors.Card)
                 .statusBarsPadding()
         ) {
-            Text(
-                "比赛",
-                color = DqdColors.TextPrimary,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.padding(start = 16.dp, top = 10.dp, bottom = 6.dp)
-            )
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                itemsIndexed(categories) { idx, cat ->
-                    val active = idx == selectedCatIndex
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.clickable { selectedCatIndex = idx }
-                    ) {
-                        Text(
-                            cat.label,
-                            color = if (active) DqdColors.Primary else DqdColors.TextSecondary,
-                            fontSize = 14.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Box(
-                            Modifier
-                                .width(if (active) 16.dp else 0.dp)
-                                .height(2.5.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(DqdColors.Primary)
-                        )
+                Text(
+                    "比赛",
+                    color = DqdColors.TextPrimary,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hiddenLeagues.isNotEmpty()) {
+                    Text(
+                        "已隐藏 ${hiddenLeagues.size}",
+                        color = DqdColors.TextTertiary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
+                }
+                IconButton(onClick = { showFilter = true }) {
+                    Icon(
+                        Icons.Rounded.Tune,
+                        contentDescription = "联赛筛选",
+                        tint = if (hiddenLeagues.isEmpty()) DqdColors.TextSecondary else DqdColors.Primary
+                    )
+                }
+            }
+            if (!pureMode) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    itemsIndexed(categories) { idx, cat ->
+                        val active = idx == safeCatIndex
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.clickable { selectedCatIndex = idx }
+                        ) {
+                            Text(
+                                cat.label,
+                                color = if (active) DqdColors.Primary else DqdColors.TextSecondary,
+                                fontSize = 14.5.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Box(
+                                Modifier
+                                    .width(if (active) 16.dp else 0.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(DqdColors.Primary)
+                            )
+                        }
                     }
                 }
             }
@@ -145,36 +240,25 @@ fun MatchTab(
             when {
                 loading && matches.isEmpty() -> LoadingBox()
                 error != null && matches.isEmpty() -> ErrorRetryBox(error!!, onRetry = { scope.launch { load() } })
-                matches.isEmpty() -> EmptyBox("${currentCat.label} 暂时没有比赛")
+                rows.isEmpty() -> EmptyBox("${currentCat.label} 近期没有比赛")
                 else -> {
-                    val grouped = remember(matches) { matches.groupBy { it.dateGroup } }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 16.dp)
+                        contentPadding = PaddingValues(bottom = 92.dp)
                     ) {
-                        grouped.forEach { (dateStr, list) ->
-                            stickyHeader(key = "date_$dateStr") {
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .background(DqdColors.Bg)
-                                        .padding(horizontal = 16.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        dateStr,
-                                        color = DqdColors.TextSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("${list.size} 场", color = DqdColors.TextTertiary, fontSize = 11.sp)
+                        rows.forEachIndexed { index, row ->
+                            when (row) {
+                                is MatchRowItem.Header -> stickyHeader(key = "date_${row.date}_$index") {
+                                    MatchDateHeader(row.date, row.count)
                                 }
-                            }
-                            itemsIndexed(list, key = { i, m -> "${m.id}_$i" }) { i, match ->
-                                DqdMatchRow(match = match, onClick = { onOpenMatch(match.id) })
-                                if (i != list.lastIndex) {
+                                is MatchRowItem.Row -> item(key = "match_${row.match.id}") {
+                                    DqdMatchRow(
+                                        match = row.match,
+                                        starA = starLevel(row.match.teamAId, row.match.teamA, primaryKeySet),
+                                        starB = starLevel(row.match.teamBId, row.match.teamB, primaryKeySet),
+                                        onClick = { onOpenMatch(row.match.id) }
+                                    )
                                     HorizontalDivider(
                                         modifier = Modifier
                                             .background(DqdColors.Card)
@@ -190,10 +274,32 @@ fun MatchTab(
             }
         }
     }
+
+    if (showFilter) {
+        LeagueFilterSheet(
+            leagues = leagueStats,
+            hidden = hiddenLeagues,
+            onToggle = { LocalStore.toggleLeague(it) },
+            onApplyPreset = { mode ->
+                val all = leagueStats.map { it.first }
+                when (mode) {
+                    0 -> LocalStore.setHiddenLeagues(emptySet())
+                    1 -> LocalStore.setHiddenLeagues(all.filter { LeagueTier.tierOf(it) > 0 }.toSet())
+                    else -> LocalStore.setHiddenLeagues(all.filter { LeagueTier.tierOf(it) >= 2 }.toSet())
+                }
+            },
+            onDismiss = { showFilter = false }
+        )
+    }
 }
 
 @Composable
-fun DqdMatchRow(match: Match, onClick: () -> Unit) {
+fun DqdMatchRow(
+    match: Match,
+    starA: TeamStar = TeamStar.NONE,
+    starB: TeamStar = TeamStar.NONE,
+    onClick: () -> Unit
+) {
     val compColor = remember(match.competitionColor) {
         match.competitionColor?.let { runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull() }
     }
@@ -247,6 +353,10 @@ fun DqdMatchRow(match: Match, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.End
                 )
+                if (starA != TeamStar.NONE) {
+                    Spacer(Modifier.width(3.dp))
+                    TeamStarMark(starA)
+                }
                 Spacer(Modifier.width(8.dp))
                 TeamCrest(match.logoA, 22)
             }
@@ -291,6 +401,10 @@ fun DqdMatchRow(match: Match, onClick: () -> Unit) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (starB != TeamStar.NONE) {
+                    Spacer(Modifier.width(3.dp))
+                    TeamStarMark(starB)
+                }
             }
         }
     }
@@ -313,4 +427,214 @@ fun TeamCrest(url: String?, sizeDp: Int) {
             modifier = Modifier.size(sizeDp.dp)
         )
     }
+}
+
+/** 比赛行在列表中的两种形态：日期分组头 / 单场比赛 */
+private sealed interface MatchRowItem {
+    data class Header(val date: String, val count: Int) : MatchRowItem
+    data class Row(val match: Match) : MatchRowItem
+}
+
+/** 球队星标级别：仅「主队」加星，普通关注不加 */
+enum class TeamStar { NONE, PRIMARY }
+
+private fun starLevel(
+    teamId: String,
+    teamName: String,
+    primaryKeys: Set<String>
+): TeamStar = when {
+    teamId.isNotBlank() && teamId in primaryKeys -> TeamStar.PRIMARY
+    teamName.isNotBlank() && teamName.trim() in primaryKeys -> TeamStar.PRIMARY
+    else -> TeamStar.NONE
+}
+
+/** 按日期分组展开成扁平列表（保持传入顺序，即时间正序） */
+private fun buildMatchRows(list: List<Match>): List<MatchRowItem> =
+    list.groupBy { it.dateGroup }.flatMap { (date, items) ->
+        listOf(MatchRowItem.Header(date, items.size)) + items.map { MatchRowItem.Row(it) }
+    }
+
+/**
+ * 初始定位锚点：最后一场已结束的比赛（即最新完赛）。
+ * 一场都没结束时退回第一场。
+ */
+private fun findAnchorIndex(rows: List<MatchRowItem>): Int {
+    val lastPlayed = rows.indexOfLast { it is MatchRowItem.Row && it.match.isPlayed }
+    if (lastPlayed >= 0) return lastPlayed
+    return rows.indexOfFirst { it is MatchRowItem.Row }
+}
+
+/** 日期相对今天的天数差（解析失败返回 null） */
+private fun dayOffsetOf(date: String): Long? {
+    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
+    val target = runCatching { fmt.parse(date) }.getOrNull() ?: return null
+    val today = runCatching { fmt.parse(fmt.format(Date())) }.getOrNull() ?: return null
+    return Math.round((target.time - today.time).toDouble() / 86_400_000.0)
+}
+
+@Composable
+private fun MatchDateHeader(date: String, count: Int) {
+    val relative = when (dayOffsetOf(date)) {
+        -1L -> "昨天"
+        0L -> "今天"
+        1L -> "明天"
+        else -> null
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(DqdColors.Bg)
+            .padding(horizontal = 16.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (relative != null) {
+            Text(
+                relative,
+                color = DqdColors.Primary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            date,
+            color = DqdColors.TextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(Modifier.width(8.dp))
+        Text("$count 场", color = DqdColors.TextTertiary, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun TeamStarMark(level: TeamStar) {
+    Icon(
+        Icons.Rounded.Star,
+        contentDescription = "主队",
+        tint = Color(0xFFFFC53D),
+        modifier = Modifier.size(13.dp)
+    )
+}
+
+/** 联赛筛选面板：勾选要显示的赛事，并提供「全部/只看主流/隐藏冷门」三个预设 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LeagueFilterSheet(
+    leagues: List<Pair<String, Int>>,
+    hidden: Set<String>,
+    onToggle: (String) -> Unit,
+    onApplyPreset: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = DqdColors.Card,
+        contentColor = DqdColors.TextPrimary
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "联赛筛选",
+                    color = DqdColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text("${leagues.size} 个赛事", color = DqdColors.TextTertiary, fontSize = 11.sp)
+            }
+            Text(
+                "取消勾选即隐藏该赛事；「只看主流」保留五大联赛、欧战、中超亚冠与国家队大赛",
+                color = DqdColors.TextTertiary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterPresetChip("全部显示") { onApplyPreset(0) }
+                FilterPresetChip("只看主流") { onApplyPreset(1) }
+                FilterPresetChip("隐藏冷门") { onApplyPreset(2) }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+            ) {
+                items(leagues, key = { it.first }) { entry ->
+                    val name = entry.first
+                    val count = entry.second
+                    val visible = name !in hidden
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggle(name) }
+                            .padding(end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = visible,
+                            onCheckedChange = { onToggle(name) },
+                            colors = CheckboxDefaults.colors(checkedColor = DqdColors.Primary)
+                        )
+                        Text(
+                            name,
+                            color = if (visible) DqdColors.TextPrimary else DqdColors.TextTertiary,
+                            fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LeagueTierTag(LeagueTier.tierOf(name))
+                        Spacer(Modifier.width(8.dp))
+                        Text("$count 场", color = DqdColors.TextTertiary, fontSize = 11.sp)
+                    }
+                }
+                item { Spacer(Modifier.height(16.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterPresetChip(text: String, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(DqdColors.Bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(text, color = DqdColors.Primary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun LeagueTierTag(tier: Int) {
+    val color = when (tier) {
+        0 -> DqdColors.Primary
+        1 -> Color(0xFFE0A93B)
+        else -> DqdColors.TextTertiary
+    }
+    Text(
+        LeagueTier.label(tier),
+        color = color,
+        fontSize = 9.5.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(3.dp))
+            .background(color.copy(alpha = 0.14f))
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+    )
 }

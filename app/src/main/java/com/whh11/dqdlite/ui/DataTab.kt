@@ -25,6 +25,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -34,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,10 +61,13 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.data.DataMenuGroup
 import com.whh11.dqdlite.data.DqdApi
+import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.MenuLeague
 import com.whh11.dqdlite.data.PlayerRankRow
 import com.whh11.dqdlite.data.RankSubTab
 import com.whh11.dqdlite.data.StandingRow
+import com.whh11.dqdlite.data.StandingTable
+import com.whh11.dqdlite.data.StandingZone
 import kotlinx.coroutines.launch
 
 /**
@@ -81,7 +92,7 @@ fun DataTab(
 
     // 0 = 积分榜, 1 = 球员榜
     var mainDimension by remember { mutableIntStateOf(0) }
-    var standings by remember { mutableStateOf<List<StandingRow>>(emptyList()) }
+    var standings by remember { mutableStateOf(StandingTable()) }
     var rankSubTabs by remember { mutableStateOf<List<RankSubTab>>(emptyList()) }
     var selectedRankSubIdx by remember { mutableIntStateOf(0) }
     var playerRows by remember { mutableStateOf<List<PlayerRankRow>>(emptyList()) }
@@ -96,7 +107,9 @@ fun DataTab(
             .onSuccess { groups ->
                 menuGroups = groups
                 if (selectedLeague == null) {
-                    selectedLeague = groups.firstOrNull()?.leagues?.firstOrNull()
+                    // 标签栏排第一的赛事即默认展示
+                    val all = groups.firstOrNull()?.leagues.orEmpty()
+                    selectedLeague = tabLeaguesOf(all, LocalStore.leagueOrder.value).firstOrNull()
                 }
             }
             .onFailure { menuError = it.message ?: "无法加载赛事目录" }
@@ -143,8 +156,34 @@ fun DataTab(
         contentLoading = false
     }
 
-    val hotLeagues = remember(menuGroups) {
-        menuGroups.firstOrNull()?.leagues?.take(12).orEmpty()
+    val leagueOrder by LocalStore.leagueOrder.collectAsState()
+    var reorderMode by remember { mutableStateOf(false) }
+
+    // 标签栏 = 用户自定义的全部赛事（不限个数）；未自定义时回退官方前 12
+    val allLeagues = remember(menuGroups) { menuGroups.firstOrNull()?.leagues.orEmpty() }
+    val tabLeagues = remember(allLeagues, leagueOrder) { tabLeaguesOf(allLeagues, leagueOrder) }
+    val tabIds = remember(tabLeagues) { tabLeagues.map { it.id } }
+
+    // 把某个赛事在标签栏里前后移动一格
+    fun moveLeague(id: String, delta: Int) {
+        val ids = tabIds.toMutableList()
+        val from = ids.indexOf(id)
+        val to = from + delta
+        if (from < 0 || to < 0 || to >= ids.size) return
+        val tmp = ids[from]
+        ids[from] = ids[to]
+        ids[to] = tmp
+        LocalStore.setLeagueOrder(ids)
+    }
+
+    // 从标签栏移除 / 加入（加入后排在最后，可在排序模式里前移）
+    fun removeLeagueTab(id: String) {
+        if (tabIds.size <= 1) return
+        LocalStore.setLeagueOrder(tabIds - id)
+    }
+
+    fun toggleLeagueTab(id: String) {
+        if (id in tabIds) removeLeagueTab(id) else LocalStore.setLeagueOrder(tabIds + id)
     }
 
     Column(
@@ -174,39 +213,122 @@ fun DataTab(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (reorderMode) {
+                    Text(
+                        "完成",
+                        color = DqdColors.Primary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { reorderMode = false }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                } else {
+                    IconButton(onClick = { reorderMode = true }) {
+                        Icon(
+                            Icons.Outlined.SwapHoriz,
+                            contentDescription = "调整标签顺序",
+                            tint = DqdColors.TextSecondary
+                        )
+                    }
+                }
                 IconButton(onClick = { showLeaguePicker = true }) {
                     Icon(Icons.Outlined.GridView, contentDescription = "全部赛事", tint = DqdColors.TextPrimary)
                 }
             }
 
-            if (hotLeagues.isNotEmpty()) {
+            if (tabLeagues.isNotEmpty()) {
+                if (reorderMode) {
+                    Text(
+                        "‹ › 调整顺序，× 移出标签栏，末尾 + 添加其它赛事；排第一的即默认展示",
+                        color = DqdColors.TextTertiary,
+                        fontSize = 10.5.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+                    )
+                }
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    itemsIndexed(hotLeagues) { _, lg ->
+                    itemsIndexed(tabLeagues, key = { _, lg -> "tab_${lg.id}" }) { idx, lg ->
                         val active = lg.id == selectedLeague?.id
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.clickable {
-                                selectedLeague = lg
-                                mainDimension = 0
-                            }
-                        ) {
-                            Text(
-                                lg.label,
-                                color = if (active) DqdColors.Primary else DqdColors.TextSecondary,
-                                fontSize = 14.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Box(
+                        if (reorderMode) {
+                            Row(
                                 Modifier
-                                    .width(if (active) 16.dp else 0.dp)
-                                    .height(2.5.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(DqdColors.Primary)
-                            )
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (active) DqdColors.PrimaryContainer else DqdColors.Bg)
+                                    .padding(horizontal = 2.dp, vertical = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ReorderArrow(Icons.Rounded.KeyboardArrowLeft, idx > 0) { moveLeague(lg.id, -1) }
+                                Text(
+                                    lg.label,
+                                    color = if (active) DqdColors.Primary else DqdColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1
+                                )
+                                ReorderArrow(Icons.Rounded.KeyboardArrowRight, idx < tabLeagues.lastIndex) {
+                                    moveLeague(lg.id, 1)
+                                }
+                                if (tabLeagues.size > 1) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "移出标签栏",
+                                        tint = DqdColors.TextTertiary,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { removeLeagueTab(lg.id) }
+                                            .padding(3.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    selectedLeague = lg
+                                    mainDimension = 0
+                                }
+                            ) {
+                                Text(
+                                    lg.label,
+                                    color = if (active) DqdColors.Primary else DqdColors.TextSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Box(
+                                    Modifier
+                                        .width(if (active) 16.dp else 0.dp)
+                                        .height(2.5.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(DqdColors.Primary)
+                                )
+                            }
+                        }
+                    }
+                    if (reorderMode) {
+                        item(key = "add_league") {
+                            Row(
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(DqdColors.Bg)
+                                    .clickable { showLeaguePicker = true }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Add,
+                                    contentDescription = "添加赛事",
+                                    tint = DqdColors.Primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text("添加赛事", color = DqdColors.Primary, fontSize = 12.5.sp)
+                            }
                         }
                     }
                 }
@@ -314,7 +436,13 @@ fun DataTab(
                     color = DqdColors.TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp)
+                )
+                Text(
+                    "点名称直接查看；点右上角 ★ 加入/移出标签栏（标签栏顺序即数据页展示顺序）",
+                    color = DqdColors.TextTertiary,
+                    fontSize = 10.5.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 3.dp)
                 )
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
@@ -348,9 +476,9 @@ fun DataTab(
                 ) {
                     items(leagues, key = { "${selectedGroupIdx}_${it.id}_${it.label}" }) { lg ->
                         val active = lg.id == selectedLeague?.id
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
+                        val inTabs = lg.id in tabIds
+                        Box(
+                            Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (active) DqdColors.PrimaryContainer else DqdColors.SurfaceHigh)
                                 .clickable {
@@ -358,25 +486,44 @@ fun DataTab(
                                     mainDimension = 0
                                     showLeaguePicker = false
                                 }
-                                .padding(vertical = 10.dp, horizontal = 4.dp)
                         ) {
-                            if (!lg.logo.isNullOrBlank()) {
-                                AsyncImage(
-                                    model = lg.logo,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.size(28.dp)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp, horizontal = 4.dp)
+                            ) {
+                                if (!lg.logo.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = lg.logo,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                    Spacer(Modifier.height(5.dp))
+                                }
+                                Text(
+                                    lg.label,
+                                    color = if (active) DqdColors.Primary else DqdColors.TextPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
                                 )
-                                Spacer(Modifier.height(5.dp))
                             }
-                            Text(
-                                lg.label,
-                                color = if (active) DqdColors.Primary else DqdColors.TextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
+                            // 右上角星标：切换该赛事是否出现在顶部标签栏
+                            Icon(
+                                if (inTabs) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = if (inTabs) "移出标签栏" else "加入标签栏",
+                                tint = if (inTabs) Color(0xFFFFC53D) else DqdColors.TextTertiary,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(17.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { toggleLeagueTab(lg.id) }
+                                    .padding(2.dp)
                             )
                         }
                     }
@@ -388,9 +535,10 @@ fun DataTab(
 
 @Composable
 private fun StandingsTable(
-    rows: List<StandingRow>,
+    table: StandingTable,
     onClickTeam: (teamId: String, teamName: String) -> Unit
 ) {
+    val rows = table.rows
     if (rows.isEmpty()) {
         EmptyBox("该赛事暂无积分榜数据")
         return
@@ -398,7 +546,7 @@ private fun StandingsTable(
     val grouped = remember(rows) { rows.groupBy { it.groupTitle } }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 20.dp)
+        contentPadding = PaddingValues(bottom = 92.dp)
     ) {
         grouped.forEach { (group, list) ->
             if (group.isNotBlank()) {
@@ -498,6 +646,48 @@ private fun StandingsTable(
                 )
             }
         }
+        if (table.zones.isNotEmpty()) {
+            item(key = "zone_legend") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    table.zones.forEach { zone ->
+                        val color = runCatching { Color(android.graphics.Color.parseColor(zone.color)) }
+                            .getOrNull() ?: DqdColors.TextTertiary
+                        Row(
+                            Modifier.padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(3.dp)
+                                    .height(11.dp)
+                                    .background(color, RoundedCornerShape(2.dp))
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                "${zone.text}  ${zone.from + 1}-${zone.to + 1} 名",
+                                color = DqdColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                    if (table.note.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            table.note,
+                            color = DqdColors.TextTertiary,
+                            fontSize = 10.5.sp,
+                            lineHeight = 15.sp,
+                            maxLines = 6,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -513,7 +703,7 @@ private fun PlayerRankingTable(
     }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 20.dp)
+        contentPadding = PaddingValues(bottom = 92.dp)
     ) {
         item(key = "p_hdr") {
             Row(
@@ -595,4 +785,29 @@ private fun PlayerRankingTable(
             )
         }
     }
+}
+
+/** 标签栏赛事：自定义过则按其顺序返回全部自定义项；未自定义（或自定义项全部失效）时回退官方前 12 */
+private fun tabLeaguesOf(all: List<MenuLeague>, order: List<String>): List<MenuLeague> {
+    if (all.isEmpty()) return emptyList()
+    if (order.isEmpty()) return all.take(DEFAULT_TAB_COUNT)
+    val byId = all.associateBy { it.id }
+    return order.mapNotNull { byId[it] }.ifEmpty { all.take(DEFAULT_TAB_COUNT) }
+}
+
+private const val DEFAULT_TAB_COUNT = 12
+
+/** 排序模式下的左右移动箭头 */
+@Composable
+private fun ReorderArrow(icon: androidx.compose.ui.graphics.vector.ImageVector, enabled: Boolean, onClick: () -> Unit) {
+    Icon(
+        icon,
+        contentDescription = null,
+        tint = if (enabled) DqdColors.TextSecondary else DqdColors.Divider,
+        modifier = Modifier
+            .size(24.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(2.dp)
+    )
 }

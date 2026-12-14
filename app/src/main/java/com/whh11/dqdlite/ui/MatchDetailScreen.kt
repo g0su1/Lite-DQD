@@ -52,6 +52,7 @@ import com.whh11.dqdlite.data.LineupPlayer
 import com.whh11.dqdlite.data.MatchDetail
 import com.whh11.dqdlite.data.MatchEvent
 import com.whh11.dqdlite.data.MatchStat
+import com.whh11.dqdlite.data.News
 import kotlinx.coroutines.launch
 
 /**
@@ -62,6 +63,7 @@ fun MatchDetailScreen(
     matchId: String,
     onBack: () -> Unit,
     onOpenWeb: (String, String) -> Unit,
+    onOpenArticle: (Long, String) -> Unit = { _, _ -> },
     onOpenTeam: (teamId: String, teamName: String) -> Unit = { _, _ -> },
     onOpenPlayer: (personId: String, playerName: String) -> Unit = { _, _ -> }
 ) {
@@ -70,15 +72,26 @@ fun MatchDetailScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var subTab by remember { mutableIntStateOf(0) } // 0=赛况与统计, 1=首发阵容, 2=赛前前瞻
+    var hotPost by remember { mutableStateOf<News?>(null) } // 热度最高的相关帖子
 
     suspend fun load() {
         loading = true
         error = null
+        hotPost = null
         runCatching { DqdApi.matchDetail(matchId) }
             .onSuccess { d ->
                 detail = d
                 if (d.stats.isEmpty() && d.events.isEmpty() && d.analysis != null) {
                     subTab = 2
+                }
+                // 引用「战报bot@懂球帝」发布的本场比赛战报：
+                // match.live.match_article_id 对应的文章 writer=战报bot、source=懂球帝，
+                // 走原生文章页打开（不走 WebView，避开广告/打不开的问题）
+                val reportId = d.reportArticleId.toLongOrNull() ?: 0L
+                if (reportId > 0L) {
+                    hotPost = News(id = reportId, title = "${d.teamA} vs ${d.teamB} 战报", thumb = null,
+                        category = "", subCategory = "", comments = 0, showTime = 0L,
+                        isVideo = false, isTop = false, author = "战报bot@懂球帝")
                 }
             }
             .onFailure { error = it.message ?: "加载比赛详情失败" }
@@ -211,6 +224,44 @@ fun MatchDetailScreen(
                     if (meta.isNotBlank()) {
                         Spacer(Modifier.height(10.dp))
                         Text(meta, color = DqdColors.TextTertiary, fontSize = 11.5.sp, textAlign = TextAlign.Center)
+                    }
+
+                    // 战报bot@懂球帝 发布的本场比赛战报帖
+                    hotPost?.let { post ->
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(DqdColors.PrimaryContainer)
+                                .clickable { onOpenArticle(post.id, post.title) }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Outlined.OpenInBrowser,
+                                contentDescription = null,
+                                tint = DqdColors.Primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "战报bot@懂球帝 · 本场战报",
+                                    color = DqdColors.Primary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    post.title,
+                                    color = DqdColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text("›", color = DqdColors.Primary, fontSize = 20.sp)
+                        }
                     }
                 }
 

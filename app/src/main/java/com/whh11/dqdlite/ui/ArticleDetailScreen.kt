@@ -335,7 +335,7 @@ fun ArticleDetailScreen(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(DqdColors.SurfaceHigh)
-                                        .clickable { viewerImageUrl = block.url }
+                                        .clickable { viewerImageUrl = block.fullUrl }
                                 )
                                 if (block.caption.isNotBlank()) {
                                     Text(

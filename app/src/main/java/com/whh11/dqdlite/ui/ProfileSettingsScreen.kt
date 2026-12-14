@@ -23,6 +23,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -41,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whh11.dqdlite.data.LocalStore
+import kotlin.math.roundToInt
 import com.whh11.dqdlite.data.SavedArticle
 import com.whh11.dqdlite.data.ThemeMode
 
@@ -51,7 +54,9 @@ fun ProfileSettingsScreen(
 ) {
     val themeMode by LocalStore.themeMode.collectAsState()
     val amoled by LocalStore.amoled.collectAsState()
+    val pureMode by LocalStore.pureMode.collectAsState()
     val fontScale by LocalStore.fontScale.collectAsState()
+    val barAlpha by LocalStore.bottomBarAlpha.collectAsState()
     val favorites by LocalStore.favorites.collectAsState()
     val history by LocalStore.history.collectAsState()
 
@@ -176,6 +181,35 @@ fun ProfileSettingsScreen(
                             .background(DqdColors.Card)
                             .padding(14.dp)
                     ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("纯粹模式 · 只看足球", color = DqdColors.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "开启后首页、比赛、关注仅显示足球内容（数据页不受影响）",
+                                    color = DqdColors.TextTertiary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(
+                                checked = pureMode,
+                                onCheckedChange = { LocalStore.setPureMode(it) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = DqdColors.Primary)
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DqdColors.Card)
+                            .padding(14.dp)
+                    ) {
                         Text("显示字号", color = DqdColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Text("仅缩放文字大小，不改变图标与边距", color = DqdColors.TextTertiary, fontSize = 12.sp)
                         Spacer(Modifier.height(10.dp))
@@ -196,6 +230,67 @@ fun ProfileSettingsScreen(
                                         label,
                                         color = if (active) Color.White else DqdColors.TextPrimary,
                                         fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DqdColors.Card)
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("底栏胶囊透明度", color = DqdColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "越透越能看到下层内容；上滑列表时底栏缩回底边，下滑弹回",
+                                    color = DqdColors.TextTertiary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Text(
+                                "${(barAlpha * 100).roundToInt()}%",
+                                color = DqdColors.Primary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Slider(
+                            value = barAlpha,
+                            onValueChange = { LocalStore.setBottomBarAlpha(it) },
+                            valueRange = 0.35f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = DqdColors.Primary,
+                                activeTrackColor = DqdColors.Primary,
+                                inactiveTrackColor = DqdColors.SurfaceHigh
+                            )
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("很透" to 0.45f, "标准" to 0.82f, "不透明" to 1.0f).forEach { (label, value) ->
+                                val active = kotlin.math.abs(barAlpha - value) < 0.03f
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (active) DqdColors.Primary else DqdColors.SurfaceHigh)
+                                        .clickable { LocalStore.setBottomBarAlpha(value) }
+                                        .padding(vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        label,
+                                        color = if (active) Color.White else DqdColors.TextPrimary,
+                                        fontSize = 12.sp,
                                         fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
                                     )
                                 }
