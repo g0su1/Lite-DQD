@@ -54,6 +54,7 @@ import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.TeamDetail
+import com.whh11.dqdlite.data.TeamLeagueRank
 import kotlinx.coroutines.launch
 
 /**
@@ -70,6 +71,7 @@ fun TeamDetailScreen(
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<TeamDetail?>(null) }
+    var leagueRank by remember { mutableStateOf<TeamLeagueRank?>(null) }
     var relatedNews by remember { mutableStateOf<List<News>>(emptyList()) }
     var newsLoading by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(true) }
@@ -92,6 +94,10 @@ fun TeamDetailScreen(
                 val kws = listOf(td.name, fallbackName, td.name.removeSuffix("俱乐部"))
                 relatedNews = runCatching { DqdApi.relatedNews(kws) }.getOrDefault(emptyList())
                 newsLoading = false
+                // 联赛 + 排名：走赛程主赛事反查积分榜，失败就只显示队名（不影响其它内容）
+                leagueRank = runCatching {
+                    DqdApi.teamLeagueRank(teamId, td.name.ifBlank { fallbackName }, td.schedule)
+                }.getOrNull()
             }
             .onFailure {
                 error = it.message ?: "球队主页加载失败"
@@ -133,6 +139,26 @@ fun TeamDetailScreen(
                 )
                 if (!td?.enName.isNullOrBlank()) {
                     Text(td!!.enName, color = DqdColors.TextTertiary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                // 当前联赛 + 排名（例：西甲 · 第 1 名）
+                leagueRank?.let { lr ->
+                    Spacer(Modifier.height(1.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            lr.leagueName,
+                            color = DqdColors.TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(" · ", color = DqdColors.TextTertiary, fontSize = 11.sp)
+                        Text(
+                            "第 ${lr.rank} 名",
+                            color = DqdColors.Primary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
             IconButton(onClick = {

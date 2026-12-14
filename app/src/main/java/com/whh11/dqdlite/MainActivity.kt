@@ -215,7 +215,9 @@ private fun DqdAppRoot() {
                 articleId = id,
                 fallbackTitle = title,
                 onBack = { navController.popBackStack() },
-                onOpenWeb = { url, t -> navController.navigate("web?url=${enc(url)}&title=${enc(t)}") }
+                onOpenWeb = { url, t -> navController.navigate("web?url=${enc(url)}&title=${enc(t)}") },
+                onOpenTeam = { tid, name -> navController.navigate("team/$tid?name=${enc(name)}") },
+                onOpenPlayer = { pid, name -> navController.navigate("player/$pid?name=${enc(name)}") }
             )
         }
 

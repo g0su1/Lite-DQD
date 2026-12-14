@@ -50,8 +50,20 @@ data class ArticleDetail(
     val blocks: List<ContentBlock>,
     val imageUrls: List<String>,
     val videoUrl: String? = null,
-    val webUrl: String = "https://m.dongqiudi.com/article/$id.html"
+    val webUrl: String = "https://m.dongqiudi.com/article/$id.html",
+    /** 帖子涉及的球队 / 球员（来自官方 infos.channels，按相关度排序） */
+    val entities: List<ArticleEntity> = emptyList()
 )
+
+/** 文章关联实体：kind = "team" / "player"，id 为球队或球员 ID（可直接跳转原生主页） */
+data class ArticleEntity(
+    val kind: String,
+    val id: String,
+    val name: String,
+    val logo: String?
+) {
+    val isTeam: Boolean get() = kind == "team"
+}
 
 data class CommentItem(
     val id: String,
@@ -254,6 +266,13 @@ data class TeamDetail(
     val honors: List<TeamHonor>,
     val members: List<TeamMemberItem>,
     val schedule: List<Match>
+)
+
+/** 球队当前所在联赛与排名（由赛程主赛事 + 该赛事积分榜反查得出） */
+data class TeamLeagueRank(
+    val leagueName: String,
+    val rank: Int,
+    val leagueId: String = ""
 )
 
 data class PlayerCareerItem(

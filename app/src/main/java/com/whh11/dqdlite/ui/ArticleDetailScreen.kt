@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -74,7 +75,9 @@ fun ArticleDetailScreen(
     articleId: Long,
     fallbackTitle: String,
     onBack: () -> Unit,
-    onOpenWeb: (url: String, title: String) -> Unit
+    onOpenWeb: (url: String, title: String) -> Unit,
+    onOpenTeam: (teamId: String, teamName: String) -> Unit = { _, _ -> },
+    onOpenPlayer: (personId: String, playerName: String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -346,6 +349,14 @@ fun ArticleDetailScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    // 正文下方、评论上方：本贴涉及的球队 / 球员，一键跳原生主页
+                    val entities = article?.entities.orEmpty()
+                    if (entities.isNotEmpty()) {
+                        item(key = "article_entities") {
+                            ArticleEntityStrip(entities, onOpenTeam, onOpenPlayer)
                         }
                     }
 

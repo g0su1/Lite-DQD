@@ -309,6 +309,34 @@ object DqdApi {
                 .ifBlank { videoObj?.optString("src").orEmpty() }
         )
 
+        // 关联实体：官方 infos.channels 给出本贴涉及的球队/球员，href 里带真实 ID
+        // 形如 dongqiudi:///team/50000516 / dongqiudi:///player/50208586
+        val entities = ArrayList<ArticleEntity>()
+        val channels = d.optJSONObject("infos")?.optJSONArray("channels")
+        if (channels != null) {
+            for (i in 0 until channels.length()) {
+                val c = channels.optJSONObject(i) ?: continue
+                val name = cleanText(c.optString("tag"))
+                val href = c.optString("href").trim()
+                if (name.isBlank() || href.isBlank()) continue
+                val kind = when {
+                    href.contains("/team/") -> "team"
+                    href.contains("/player/") -> "player"
+                    else -> continue
+                }
+                val id = href.substringAfterLast('/')
+                if (id.isBlank()) continue
+                entities.add(
+                    ArticleEntity(
+                        kind = kind,
+                        id = id,
+                        name = name,
+                        logo = normalizeUrl(c.optString("thumb"))
+                    )
+                )
+            }
+        }
+
         return ArticleDetail(
             id = articleId,
             title = title,
@@ -317,7 +345,8 @@ object DqdApi {
             thumb = thumb,
             blocks = blocks,
             imageUrls = images.toList(),
-            videoUrl = videoUrl
+            videoUrl = videoUrl,
+            entities = entities
         )
     }
 
@@ -969,6 +998,42 @@ object DqdApi {
             )
         }
         return out
+    }
+
+    /**
+     * 球队当前联赛与排名。
+     * 官方 team/detail 接口的 base_info.league_id / rank 实测为空，因此反查：
+     * 1) 全赛季赛程里出现次数最多的「联赛」（排除杯赛/资格赛/友谊）；
+     * 2) 数据页目录里找到同名联赛，拿它的积分榜地址；
+     * 3) 积分榜里用 teamId（回退队名）定位本队名次。
+     */
+    suspend fun teamLeagueRank(
+        teamId: String,
+        teamName: String,
+        schedule: List<Match>
+    ): TeamLeagueRank? = withContext(Dispatchers.IO) {
+        val isLeague = { n: String ->
+            val x = n.trim()
+            x.isNotBlank() && !x.contains("杯") && !x.contains("资格") &&
+                !x.contains("友谊") && !x.contains("附加") && !x.contains("热身")
+        }
+        val candidates = schedule.map { it.competition.trim() }.filter(isLeague)
+        val leagueName = candidates.groupingBy { it }.eachCount()
+            .maxByOrNull { it.value }?.key
+            ?: return@withContext null
+
+        val leagues = runCatching { dataMenu() }.getOrDefault(emptyList())
+            .flatMap { it.leagues }
+        val league = leagues.firstOrNull { it.label == leagueName }
+            ?: leagues.firstOrNull { it.label.contains(leagueName) || leagueName.contains(it.label) }
+            ?: return@withContext null
+
+        val table = runCatching { standings(league.standingUrl) }.getOrNull()
+            ?: return@withContext null
+        val row = table.rows.firstOrNull { it.teamId.isNotBlank() && it.teamId == teamId }
+            ?: table.rows.firstOrNull { it.teamName.trim() == teamName.trim() }
+            ?: return@withContext null
+        TeamLeagueRank(leagueName = league.label, rank = row.rank, leagueId = league.id)
     }
 
     /** 10. 官方球队主页（档案/荣誉 + 全赛季赛程 + 一线队大名单） */
