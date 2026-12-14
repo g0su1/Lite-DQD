@@ -208,16 +208,31 @@ fun TeamDetailScreen(
         }
         HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
 
-        when {
-            loading -> LoadingBox()
-            error != null && detail == null -> ErrorRetryBox(error!!, onRetry = { scope.launch { load() } })
-            else -> {
-                val td = detail!!
-                when (subTab) {
-                    0 -> TeamScheduleTab(td.schedule, onOpenMatch)
-                    1 -> TeamNewsTab(newsLoading, relatedNews, td.name, onOpenArticle)
-                    2 -> TeamMembersTab(td.members, onOpenPlayer)
-                    else -> TeamFactsTab(td)
+        Box(
+            Modifier
+                .fillMaxSize()
+                // 左右滑动切换「赛程 / 新闻 / 大名单 / 资料」，
+                // 四个子页都只有纵向列表，不存在被内层横向滚动抢走拖动的情况
+                .then(
+                    swipeToSwitchTab(
+                        canPrev = subTab > 0,
+                        canNext = subTab < 3,
+                        onPrev = { subTab = (subTab - 1).coerceAtLeast(0) },
+                        onNext = { subTab = (subTab + 1).coerceAtMost(3) }
+                    )
+                )
+        ) {
+            when {
+                loading -> LoadingBox()
+                error != null && detail == null -> ErrorRetryBox(error!!, onRetry = { scope.launch { load() } })
+                else -> {
+                    val td = detail!!
+                    when (subTab) {
+                        0 -> TeamScheduleTab(td.schedule, onOpenMatch)
+                        1 -> TeamNewsTab(newsLoading, relatedNews, td.name, onOpenArticle)
+                        2 -> TeamMembersTab(td.members, onOpenPlayer)
+                        else -> TeamFactsTab(td)
+                    }
                 }
             }
         }

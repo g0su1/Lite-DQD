@@ -71,6 +71,22 @@ object DqdApi {
         else -> ""
     }
 
+    /**
+     * 圈子动态（用户发布的帖子）识别 —— 首页资讯流会把「圈子」的用户帖混进 articles。
+     *
+     * 实测特征（抓 6 个标签 × 2 页共 167 条统计）：
+     * - 真资讯：category 为字符串（足球/…），url 一律是 `https://n.dongqiudi.com/webapp/news.html?...`
+     * - 视频/图集：url 为 `dongqiudi:///feed/xxx`、`dongqiudi://v1/videoFullscreen/...`，category 仍是「足球」
+     * - 圈子帖：category 是布尔 false、secondary_category 为空数组、url 为 `dongqiudi:///article/37xxxxx`、带 topic
+     *
+     * 帖子与文章是两个 id 空间（37xx 万 vs 675xx 万），详情页结构也不同，
+     * 直接点开只会落到帖子页或空白，因此在这里整条剔除。
+     */
+    internal fun isCirclePost(o: JSONObject): Boolean {
+        if (o.optString("url").startsWith("dongqiudi:///article/")) return true
+        return o.opt("category") !is String && o.optString("topic").isNotBlank()
+    }
+
     /** 纯粹模式：仅保留足球与未标注分类（置顶/未知）的资讯，剔除篮球/体坛/电竞 */
     fun onlySoccerNews(items: List<News>): List<News> =
         items.filter { it.category.isBlank() || it.category == "足球" }
@@ -169,6 +185,8 @@ object DqdApi {
             val o = list.optJSONObject(i) ?: continue
             val title = o.optString("title").ifBlank { o.optString("share_title") }.trim()
             if (title.isBlank()) continue
+            // 首页只留资讯：圈子动态（用户帖）整条跳过
+            if (isCirclePost(o)) continue
 
             val isVideo = o.optBoolean("is_video") ||
                 o.optString("showtype") == "video" ||
