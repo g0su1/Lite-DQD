@@ -505,8 +505,11 @@ object DqdApi {
             period = o.optString("minute_period"),
             competition = o.optString("competition_name").ifBlank { o.optString("competition").ifBlank { fallbackCat } },
             competitionColor = o.optString("competition_color").takeIf { it.startsWith("#") },
-            startPlay = o.optString("start_play").ifBlank { o.optString("date_utc") },
-            timeUtc = o.optString("time_utc"),
+            // 官方时间字段是 UTC 裸字符串，统一 +8 换成北京时间再往上层传
+            startPlay = MatchTime.toBeijing(
+                o.optString("start_play").ifBlank { o.optString("date_utc") }
+            ),
+            timeUtc = MatchTime.toBeijing(o.optString("time_utc")),
             category = fallbackCat
         )
     }
@@ -559,7 +562,8 @@ object DqdApi {
         val scoreB = teamBObj?.optString("score").orEmpty()
         val status = matchObj.optString("status")
         val period = matchObj.optString("minute").ifBlank { matchObj.optString("period") }
-        val startTime = matchObj.optString("start_play")
+        // UTC 裸字符串 → 北京时间（详情页只取末 5 位的开球时刻，必须换算）
+        val startTime = MatchTime.toBeijing(matchObj.optString("start_play"))
         // 官方战报文章 ID：situation 接口 match.live.match_article_id 对应网页版「懂球帝报道」
         val reportArticleId = matchObj.optJSONObject("live")?.optString("match_article_id").orEmpty()
 

@@ -45,12 +45,10 @@ import com.whh11.dqdlite.data.DqdApi
 import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
 import kotlinx.coroutines.async
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * 全赛季赛程 → 「近期赛程」列表：
@@ -58,7 +56,8 @@ import java.util.Locale
  */
 private fun arrangeSchedule(raw: List<Match>): List<Match> {
     if (raw.isEmpty()) return emptyList()
-    val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+    // startPlay 已成为北京时间，当前时刻也必须按北京时间取，否则会把未开赛误判为已结束
+    val now = MatchTime.nowText()
     val valid = raw.filter { it.startPlay.isNotBlank() }
     if (valid.isEmpty()) return raw
     val past = valid.filter { it.startPlay <= now }.sortedByDescending { it.startPlay }
