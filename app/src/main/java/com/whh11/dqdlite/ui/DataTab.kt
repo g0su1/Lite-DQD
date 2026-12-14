@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -164,6 +165,16 @@ fun DataTab(
     val tabLeagues = remember(allLeagues, leagueOrder) { tabLeaguesOf(allLeagues, leagueOrder) }
     val tabIds = remember(tabLeagues) { tabLeagues.map { it.id } }
 
+    // 当前选中赛事在标签栏中的位置（左右滑动切换用）
+    val selectedIdx = remember(tabLeagues, selectedLeague) {
+        tabLeagues.indexOfFirst { it.id == selectedLeague?.id }
+    }
+    val leagueRowState = rememberLazyListState()
+    LaunchedEffect(selectedIdx) {
+        if (selectedIdx >= 0) runCatching { leagueRowState.animateScrollToItem(selectedIdx) }
+    }
+
+
     // 把某个赛事在标签栏里前后移动一格
     fun moveLeague(id: String, delta: Int) {
         val ids = tabIds.toMutableList()
@@ -248,6 +259,7 @@ fun DataTab(
                     )
                 }
                 LazyRow(
+                    state = leagueRowState,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
@@ -396,7 +408,32 @@ fun DataTab(
         }
 
         // 主体数据列表
-        Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    // 左右滑动切换赛事标签；表格本身只做纵向滚动，不冲突
+                    // 下标在回调触发时现算，避免闭包捕获到旧的 selectedIdx
+                    swipeToSwitchTab(
+                        canPrev = selectedIdx > 0,
+                        canNext = selectedIdx in 0 until tabLeagues.lastIndex,
+                        onPrev = {
+                            val i = tabLeagues.indexOfFirst { it.id == selectedLeague?.id }
+                            tabLeagues.getOrNull(i - 1)?.let {
+                                selectedLeague = it
+                                mainDimension = 0
+                            }
+                        },
+                        onNext = {
+                            val i = tabLeagues.indexOfFirst { it.id == selectedLeague?.id }
+                            tabLeagues.getOrNull(i + 1)?.let {
+                                selectedLeague = it
+                                mainDimension = 0
+                            }
+                        }
+                    )
+                )
+        ) {
             when {
                 menuLoading -> LoadingBox()
                 menuError != null && menuGroups.isEmpty() -> ErrorRetryBox(menuError!!, onRetry = { scope.launch { loadMenu() } })

@@ -44,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,11 +65,14 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.R
 import com.whh11.dqdlite.data.DqdApi
+import com.whh11.dqdlite.data.LeagueTier
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,7 +105,22 @@ fun NewsHomeTab(
     var error by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
+    val tabRowState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+
+    // 左右滑动切换栏目后，把标签栏同步滚到选中项，避免选中项在屏幕外
+    LaunchedEffect(safeTabIndex, tabs.size) {
+        runCatching { tabRowState.animateScrollToItem(safeTabIndex) }
+    }
+
+    // 「距开赛」是相对时间：每 30 秒推进一次，避免长时间停留后显示过期倒计时
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMillis = System.currentTimeMillis()
+            delay(30_000)
+        }
+    }
 
     val headerVisible by remember {
         derivedStateOf {
@@ -119,9 +138,15 @@ fun NewsHomeTab(
             }
             .onFailure { error = it.message ?: "网络连接异常" }
         if (safeTabIndex == 0 && (focusMatches.isEmpty() || isRefresh)) {
-            runCatching { DqdApi.matches(if (pureMode) SportCategory.SOCCER else SportCategory.ALL) }
+            // 预告口径只含足球，直接取 SOCCER，省掉篮球那次分页请求
+            runCatching { DqdApi.matches(SportCategory.SOCCER) }
                 .onSuccess { list ->
-                    focusMatches = list.sortedByDescending { if (it.isLive) 2 else if (!it.isPlayed) 1 else 0 }.take(8)
+                    // 首页预告只放「五大联赛 / 欧战 / 国家队」里未开赛或进行中的比赛，
+                    // 严格按开球时间正序——进行中的比赛开球早，自然排在最前。
+                    focusMatches = list
+                        .filter { LeagueTier.isFocus(it.competition) && (it.isLive || !it.isPlayed) }
+                        .sortedWith(compareBy({ MatchTime.startMillis(it) ?: Long.MAX_VALUE }, { it.id }))
+                        .take(12)
                 }
         }
         loading = false
@@ -264,6 +289,7 @@ fun NewsHomeTab(
                 .then(if (!headerVisible) Modifier.statusBarsPadding() else Modifier)
         ) {
             LazyRow(
+                state = tabRowState,
                 contentPadding = PaddingValues(horizontal = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(20.dp)
             ) {
@@ -298,7 +324,18 @@ fun NewsHomeTab(
         PullToRefreshBox(
             isRefreshing = refreshing,
             onRefresh = { scope.launch { loadInitial(isRefresh = true) } },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    // 内容区左右滑动切栏目（横幅轮播/预告横条会先吃掉自己的横向拖动）
+                    // 用相对位移而不是 tabIndex = safeTabIndex ± 1，避免闭包里捕获到旧下标
+                    swipeToSwitchTab(
+                        canPrev = safeTabIndex > 0,
+                        canNext = safeTabIndex < tabs.lastIndex,
+                        onPrev = { tabIndex = (tabIndex - 1).coerceAtLeast(0) },
+                        onNext = { tabIndex = (tabIndex + 1).coerceAtMost(tabs.lastIndex) }
+                    )
+                )
         ) {
             when {
                 loading && items.isEmpty() -> LoadingBox()
@@ -325,10 +362,10 @@ fun NewsHomeTab(
                             }
                         }
 
-                        // 2. 今日焦点战实时横卡（参考 hupuX & 懂球帝头条）
+                        // 2. 焦点赛事预告（五大联赛 / 欧战 / 国家队，按开球时间正序）
                         if (safeTabIndex == 0 && focusMatches.isNotEmpty()) {
                             item(key = "score_strip") {
-                                FocusMatchStrip(focusMatches, onOpenMatch)
+                                FocusMatchStrip(focusMatches, nowMillis, onOpenMatch)
                             }
                         }
 
@@ -453,48 +490,110 @@ private fun HeroBannerCarousel(
 @Composable
 private fun FocusMatchStrip(
     matches: List<Match>,
+    now: Long,
     onOpenMatch: (String) -> Unit
 ) {
-    LazyRow(
-        modifier = Modifier
+    Column(
+        Modifier
             .fillMaxWidth()
             .background(DqdColors.Bg)
-            .padding(vertical = 8.dp),
-        contentPadding = PaddingValues(horizontal = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(top = 9.dp, bottom = 7.dp)
     ) {
-        items(matches, key = { it.id }) { m ->
-            Column(
-                Modifier
-                    .width(156.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(DqdColors.Card)
-                    .clickable { onOpenMatch(m.id) }
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        m.competition,
-                        color = DqdColors.TextTertiary,
-                        fontSize = 10.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        if (m.isLive) m.period.ifBlank { "直播中" } else if (m.isPlayed) "完场" else m.timeLabel,
-                        color = if (m.isLive) DqdColors.Red else DqdColors.TextTertiary,
-                        fontSize = 10.sp,
-                        fontWeight = if (m.isLive) FontWeight.Bold else FontWeight.Normal
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                MiniTeamScoreLine(m.logoA, m.teamA, if (m.hasScore) m.scoreA else "-", m.teamAWon)
-                Spacer(Modifier.height(4.dp))
-                MiniTeamScoreLine(m.logoB, m.teamB, if (m.hasScore) m.scoreB else "-", m.teamBWon)
+        // 极简小标题：一行说明预告范围，不额外占用纵向空间
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "焦点赛事",
+                color = DqdColors.TextPrimary,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "五大联赛 · 欧战 · 国家队",
+                color = DqdColors.TextTertiary,
+                fontSize = 9.5.sp,
+                maxLines = 1
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "${matches.size} 场",
+                color = DqdColors.TextTertiary,
+                fontSize = 9.5.sp
+            )
+        }
+        Spacer(Modifier.height(7.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            items(matches, key = { it.id }) { m ->
+                FocusMatchCard(m, now, onOpenMatch)
             }
         }
+    }
+}
+
+/**
+ * 单场预告卡：赛事名 / 队名比分 / 日期 + 开球时间 + 距开赛。
+ * 宽高刻意压到 172×84dp 左右，一屏能横向露出两张多，纵向只占一行卡片。
+ */
+@Composable
+private fun FocusMatchCard(
+    m: Match,
+    now: Long,
+    onOpenMatch: (String) -> Unit
+) {
+    val start = remember(m.id, m.startPlay) { MatchTime.startMillis(m) }
+    val live = m.isLive
+    val statusText = when {
+        live -> m.period.ifBlank { "进行中" }
+        start != null -> MatchTime.countdownLabel(start, now)
+        else -> m.timeLabel
+    }
+    val statusColor = if (live) DqdColors.Red else DqdColors.Primary
+    val kickoffText = if (start != null) {
+        "${MatchTime.dayLabel(start, now)} ${MatchTime.clockLabel(start)}"
+    } else {
+        m.timeLabel
+    }
+
+    Column(
+        Modifier
+            .width(172.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(DqdColors.Card)
+            .clickable { onOpenMatch(m.id) }
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                m.competition,
+                color = DqdColors.TextTertiary,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                statusText,
+                color = statusColor,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        MiniTeamScoreLine(m.logoA, m.teamA, if (m.hasScore) m.scoreA else "-", m.teamAWon)
+        Spacer(Modifier.height(3.dp))
+        MiniTeamScoreLine(m.logoB, m.teamB, if (m.hasScore) m.scoreB else "-", m.teamBWon)
+        Spacer(Modifier.height(4.dp))
+        Text(kickoffText, color = DqdColors.TextTertiary, fontSize = 9.5.sp, maxLines = 1)
     }
 }
 
@@ -506,23 +605,24 @@ private fun MiniTeamScoreLine(logo: String?, name: String, score: String, bold: 
                 model = logo,
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(15.dp)
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(5.dp))
         }
         Text(
             name,
             color = DqdColors.TextPrimary,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
+        Spacer(Modifier.width(4.dp))
         Text(
             score,
             color = if (bold) DqdColors.TextPrimary else DqdColors.TextSecondary,
-            fontSize = 13.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.Bold
         )
     }

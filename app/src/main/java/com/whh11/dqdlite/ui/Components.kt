@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +50,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,8 +63,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -413,4 +417,50 @@ private suspend fun saveImageToGallery(context: Context, url: String): Boolean =
         context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
         true
     }.getOrDefault(false)
+}
+
+/**
+ * 左右滑动切换标签栏的手势修饰符。
+ *
+ * 只接管「内部横向列表没吃掉的」横向拖动：横幅轮播（HorizontalPager）、赛事预告横条（LazyRow）
+ * 会在自己的层级先消费掉拖动，因此本手势不会把它们抢走；纵向列表照常滚动，
+ * 斜向拖动只要纵向先越过 slop，本手势即被取消。
+ *
+ * @param canPrev 是否还能往右滑（上一个标签）
+ * @param canNext 是否还能往左滑（下一个标签）
+ * @param threshold 触发切换的最小水平位移
+ */
+@Composable
+fun swipeToSwitchTab(
+    canPrev: Boolean,
+    canNext: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    threshold: Dp = 60.dp
+): Modifier {
+    val thresholdPx = with(LocalDensity.current) { threshold.toPx() }
+    // pointerInput 的键保持稳定（避免每次翻页都重启手势协程），
+    // 回调与可用性必须走 rememberUpdatedState 取最新值：
+    // 否则手势块会一直持有首次组合时的 lambda，里面捕获的标签下标永远是旧值
+    // ——表现为「滑两次后卡住不动」「往回滑一下直接跳到第一个」。
+    val latestCanPrev by rememberUpdatedState(canPrev)
+    val latestCanNext by rememberUpdatedState(canNext)
+    val latestPrev by rememberUpdatedState(onPrev)
+    val latestNext by rememberUpdatedState(onNext)
+    return Modifier.pointerInput(Unit) {
+        var dragged = 0f
+        detectHorizontalDragGestures(
+            onDragStart = { dragged = 0f },
+            onDragCancel = { dragged = 0f },
+            onDragEnd = {
+                if (dragged <= -thresholdPx && latestCanNext) latestNext()
+                else if (dragged >= thresholdPx && latestCanPrev) latestPrev()
+                dragged = 0f
+            },
+            onHorizontalDrag = { change, dragAmount ->
+                dragged += dragAmount
+                change.consume()
+            }
+        )
+    }
 }

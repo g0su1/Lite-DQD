@@ -43,6 +43,26 @@ object LeagueTier {
 
     fun isMajor(name: String): Boolean = tierOf(name) == 0
 
+    /**
+     * 首页「赛事预告」口径：五大联赛 + 欧战 + 国家队赛事。
+     * 比 [isMajor] 更窄——刻意不含中超/亚冠/日职等本土与洲内联赛，
+     * 也不含女足/青年/预备队等挂在大赛名下的次级赛事。
+     */
+    private val FOCUS_KEYS = listOf(
+        "英超", "西甲", "意甲", "德甲", "法甲",
+        "欧冠", "欧洲冠军", "欧联", "欧罗巴", "欧协", "欧洲协会", "欧洲超级杯", "欧超杯",
+        "世界杯", "世预", "欧洲杯", "欧国联", "亚洲杯", "亚运会", "奥运",
+        "美洲杯", "非洲杯", "联合会杯", "欧美杯", "金杯赛"
+    )
+
+    fun isFocus(name: String): Boolean {
+        val n = name.trim()
+        if (n.isBlank()) return false
+        // 先排除女足/青年/友谊等挂名赛事，避免「奥运女足」这类命中大赛关键词
+        if (COLD_KEYS.any { n.contains(it, ignoreCase = true) }) return false
+        return FOCUS_KEYS.any { n.contains(it, ignoreCase = true) }
+    }
+
     fun label(tier: Int): String = when (tier) {
         0 -> "主流"
         1 -> "次级"
