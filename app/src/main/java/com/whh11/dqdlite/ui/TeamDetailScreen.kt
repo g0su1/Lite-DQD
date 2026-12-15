@@ -2,6 +2,7 @@ package com.whh11.dqdlite.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,7 +38,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,9 +56,12 @@ import com.whh11.dqdlite.data.DqdApi
 import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.News
+import com.whh11.dqdlite.data.RelatedNewsCursor
 import com.whh11.dqdlite.data.TeamDetail
 import com.whh11.dqdlite.data.TeamLeagueRank
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -73,10 +80,15 @@ fun TeamDetailScreen(
     var detail by remember { mutableStateOf<TeamDetail?>(null) }
     var leagueRank by remember { mutableStateOf<TeamLeagueRank?>(null) }
     var relatedNews by remember { mutableStateOf<List<News>>(emptyList()) }
+    var newsCursor by remember { mutableStateOf(RelatedNewsCursor()) }
     var newsLoading by remember { mutableStateOf(true) }
+    var newsMoreLoading by remember { mutableStateOf(false) }
+    var newsKeywords by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
-    var subTab by remember { mutableIntStateOf(0) } // 0=赛程, 1=新闻, 2=大名单, 3=资料荣誉
+    var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=赛程, 1=新闻, 2=大名单, 3=资料荣誉
+    // 从大名单点进球员详情后返回：记住该球员 ID，回到大名单时自动滚动定位到他
+    var focusPlayerId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val followed by LocalStore.followedTeams.collectAsState()
     val isFollowed = remember(followed, teamId, fallbackName) {
@@ -91,8 +103,11 @@ fun TeamDetailScreen(
                 detail = td
                 loading = false
                 newsLoading = true
-                val kws = listOf(td.name, fallbackName, td.name.removeSuffix("俱乐部"))
-                relatedNews = runCatching { DqdApi.relatedNews(kws) }.getOrDefault(emptyList())
+                // 用别名（巴塞罗那→巴萨、皇马…）召回，避免全名匹配不到简称新闻而一片空白
+                newsKeywords = listOf(td.name, fallbackName).distinct()
+                val page = runCatching { DqdApi.relatedNewsForEntity(td.name, fallbackName) }.getOrNull()
+                relatedNews = page?.items.orEmpty()
+                newsCursor = page?.cursor ?: RelatedNewsCursor()
                 newsLoading = false
                 // 联赛 + 排名：走赛程主赛事反查积分榜，失败就只显示队名（不影响其它内容）
                 leagueRank = runCatching {
@@ -107,6 +122,25 @@ fun TeamDetailScreen(
     }
 
     LaunchedEffect(teamId) { load() }
+
+    // 加载更多关联新闻：用上一次的游标继续往后翻，把新条目并入列表（按 id/标题去重）
+    suspend fun loadMoreNews() {
+        if (newsMoreLoading || !newsCursor.hasMore || newsKeywords.isEmpty()) return
+        newsMoreLoading = true
+        val page = runCatching {
+            DqdApi.relatedNewsForEntity(newsKeywords.firstOrNull().orEmpty(), newsKeywords.drop(1).firstOrNull().orEmpty(), newsCursor)
+        }.getOrNull()
+        if (page != null) {
+            val existing = relatedNews.map { if (it.id > 0) it.id.toString() else it.title }.toSet()
+            val added = page.items.filter {
+                val key = if (it.id > 0) it.id.toString() else it.title
+                key !in existing
+            }
+            if (added.isNotEmpty()) relatedNews = (relatedNews + added).sortedByDescending { it.showTime }
+            newsCursor = page.cursor
+        }
+        newsMoreLoading = false
+    }
 
     Column(
         Modifier
@@ -229,8 +263,19 @@ fun TeamDetailScreen(
                     val td = detail!!
                     when (subTab) {
                         0 -> TeamScheduleTab(td.schedule, onOpenMatch)
-                        1 -> TeamNewsTab(newsLoading, relatedNews, td.name, onOpenArticle)
-                        2 -> TeamMembersTab(td.members, onOpenPlayer)
+                        1 -> TeamNewsTab(
+                            newsLoading, relatedNews, td.name, onOpenArticle,
+                            newsMoreLoading, newsCursor.hasMore
+                        ) { scope.launch { loadMoreNews() } }
+                        2 -> TeamMembersTab(
+                            td.members,
+                            focusPlayerId,
+                            onOpenPlayer = { pid, pname ->
+                                focusPlayerId = pid
+                                onOpenPlayer(pid, pname)
+                            },
+                            onFocusConsumed = { focusPlayerId = null }
+                        )
                         else -> TeamFactsTab(td)
                     }
                 }
@@ -245,15 +290,21 @@ private fun TeamScheduleTab(schedule: List<Match>, onOpenMatch: (String) -> Unit
         EmptyBox("暂无本赛季赛程数据")
         return
     }
-    val ordered = remember(schedule) {
-        val upcoming = schedule.filter { !it.isPlayed }
-        val played = schedule.filter { it.isPlayed }.reversed()
-        upcoming + played
+    // 与比赛页一致：由早到晚正序，进入时把「最近一场已结束」滚到屏幕中间
+    val ordered = remember(schedule) { MatchTime.orderAscending(schedule) }
+    val anchorIndex = remember(ordered) { MatchTime.anchorIndexOf(ordered) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(anchorIndex, ordered.size) {
+        if (ordered.isEmpty()) return@LaunchedEffect
+        listState.scrollToItem(anchorIndex)
+        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+        listState.scrollBy(-viewport / 2f)
     }
     LazyColumn(
         Modifier
             .fillMaxSize()
             .navigationBarsPadding(),
+        state = listState,
         contentPadding = PaddingValues(vertical = 8.dp)
     ) {
         items(ordered, key = { it.id }) { m ->
@@ -312,7 +363,10 @@ private fun TeamNewsTab(
     loading: Boolean,
     list: List<News>,
     teamName: String,
-    onOpenArticle: (News) -> Unit
+    onOpenArticle: (News) -> Unit,
+    moreLoading: Boolean = false,
+    hasMore: Boolean = false,
+    onLoadMore: () -> Unit = {}
 ) {
     when {
         loading -> LoadingBox()
@@ -320,30 +374,83 @@ private fun TeamNewsTab(
         else -> LazyColumn(
             Modifier
                 .fillMaxSize()
-                .navigationBarsPadding()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(bottom = 20.dp)
         ) {
             items(list, key = { "${it.id}_${it.title}" }) { item ->
                 NewsRowItem(item, onClick = { onOpenArticle(item) })
                 HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
             }
+            item(key = "load_more") {
+                NewsLoadMoreRow(moreLoading, hasMore, onLoadMore)
+            }
         }
+    }
+}
+
+/** 关联新闻列表底部的「加载更多」按钮：无更多时给出尽头提示 */
+@Composable
+fun NewsLoadMoreRow(loading: Boolean, hasMore: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !loading && hasMore) { onClick() }
+            .padding(vertical = 16.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            when {
+                loading -> "加载中…"
+                hasMore -> "加载更多相关资讯"
+                else -> "— 没有更多了 —"
+            },
+            color = if (hasMore && !loading) DqdColors.Primary else DqdColors.TextTertiary,
+            fontSize = 12.5.sp,
+            fontWeight = if (hasMore && !loading) FontWeight.Medium else FontWeight.Normal
+        )
     }
 }
 
 @Composable
 private fun TeamMembersTab(
     members: List<com.whh11.dqdlite.data.TeamMemberItem>,
-    onOpenPlayer: (String, String) -> Unit
+    focusPlayerId: String?,
+    onOpenPlayer: (String, String) -> Unit,
+    onFocusConsumed: () -> Unit
 ) {
     if (members.isEmpty()) {
         EmptyBox("暂无一线队大名单")
         return
     }
-    val grouped = remember(members) { members.groupBy { it.positionGroup } }
+    val grouped = remember(members) {
+        val byPos = members.groupBy { it.positionGroup }
+        val preferred = listOf("教练组", "工作人员", "前锋", "中场", "后卫", "门将")
+        preferred.mapNotNull { title -> byPos[title]?.let { title to it } } +
+            byPos.filterKeys { it !in preferred }.toList()
+    }
+    val listState = rememberLazyListState()
+    // 从球员详情返回时把刚才点进去的球员滚到屏幕中部；定位一次后清除标记，避免反复跳转
+    LaunchedEffect(focusPlayerId, grouped) {
+        if (focusPlayerId.isNullOrBlank()) return@LaunchedEffect
+        val index = grouped.indexOfFirst { (_, list) -> list.any { it.personId == focusPlayerId } }
+        if (index < 0) return@LaunchedEffect
+        // 每个分组标题占一项，该球员前面还有若干球员项 —— 算出 LazyColumn 里的真实下标
+        var itemIndex = 0
+        for ((pos, list) in grouped.take(index)) {
+            itemIndex += 1 + list.size // 分组标题 + 组内球员
+        }
+        itemIndex += 1 // 目标球员所在分组的标题
+        itemIndex += grouped[index].second.indexOfFirst { it.personId == focusPlayerId }
+        listState.scrollToItem(itemIndex.coerceAtLeast(0))
+        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+        listState.scrollBy(-viewport / 2f)
+        onFocusConsumed()
+    }
     LazyColumn(
         Modifier
             .fillMaxSize()
             .navigationBarsPadding(),
+        state = listState,
         contentPadding = PaddingValues(bottom = 24.dp)
     ) {
         grouped.forEach { (pos, list) ->
@@ -363,7 +470,8 @@ private fun TeamMembersTab(
                     Modifier
                         .fillMaxWidth()
                         .background(DqdColors.Card)
-                        .clickable { onOpenPlayer(p.personId, p.name) }
+                        // 教练/工作人员没有球员主页，点了只会得到空白页，直接禁用跳转
+                        .clickable(enabled = !p.isStaff) { onOpenPlayer(p.personId, p.name) }
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -392,6 +500,7 @@ private fun TeamMembersTab(
                     Column(Modifier.weight(1f)) {
                         Text(p.name, color = DqdColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                         val sub = listOfNotNull(
+                            p.memberType.takeIf { it.isNotBlank() && p.isStaff },
                             p.number.takeIf { it.isNotBlank() }?.let { "${it}号" },
                             p.appearances.takeIf { it.isNotBlank() && it != "0" }?.let { "出场 $it" },
                             p.goals.takeIf { it.isNotBlank() && it != "0" }?.let { "进球 $it" }

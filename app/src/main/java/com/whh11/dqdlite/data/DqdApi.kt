@@ -2,6 +2,7 @@ package com.whh11.dqdlite.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -431,6 +432,55 @@ object DqdApi {
         val total = data.optInt("comment_total", normalList.size)
         val next = data.optString("next").takeIf { it.startsWith("http") }
         return CommentPage(hotList, normalList, total, next)
+    }
+
+    /** 3b. 单条评论下的回复列表（官方 /v2/comment/{id}/reply），支持 next 游标续翻 */
+    suspend fun commentReplies(commentId: String, nextUrl: String? = null): ReplyPage = withContext(Dispatchers.IO) {
+        val url = nextUrl?.takeIf { it.startsWith("http") }
+            ?: "https://api.dongqiudi.com/v2/comment/$commentId/reply?size=20"
+        val body = get(url)
+        parseReplyPage(body)
+    }
+
+    internal fun parseReplyPage(json: String): ReplyPage {
+        val root = runCatching { JSONObject(json) }.getOrNull()
+            ?: return ReplyPage(emptyList(), null)
+        val data = root.optJSONObject("data") ?: return ReplyPage(emptyList(), null)
+
+        val users = HashMap<String, Pair<String, String?>>()
+        data.optJSONArray("user_list")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val u = arr.optJSONObject(i) ?: continue
+                val uid = u.optString("id")
+                if (uid.isNotBlank()) {
+                    users[uid] = (u.optString("username").ifBlank { "热心球迷" }) to normalizeUrl(u.optString("avatar"))
+                }
+            }
+        }
+        val replies = ArrayList<CommentItem>()
+        data.optJSONArray("reply_list")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                val content = c.optString("content").ifBlank { c.optString("content_old") }.trim()
+                if (content.isBlank()) continue
+                val uid = c.optString("user_id")
+                val pair = users[uid]
+                replies.add(
+                    CommentItem(
+                        id = c.optString("id", "reply-$i"),
+                        userName = pair?.first ?: "热心球迷",
+                        userAvatar = pair?.second,
+                        content = content,
+                        time = c.optString("created_at"),
+                        upCount = c.optInt("up_count", c.optString("up").toIntOrNull() ?: 0),
+                        replyCount = 0,
+                        isHot = false
+                    )
+                )
+            }
+        }
+        val next = data.optString("next").takeIf { it.startsWith("http") }
+        return ReplyPage(replies, next)
     }
 
     /**
@@ -1065,7 +1115,45 @@ object DqdApi {
         val memberDeferred = async(Dispatchers.IO) {
             runCatching { get("https://sport-data.dongqiudi.com/soccer/biz/dqd/team/member/$teamId") }.getOrNull()
         }
-        parseTeamDetail(teamId, detailDeferred.await(), scheduleDeferred.await(), memberDeferred.await())
+        val detailJson = detailDeferred.await()
+        val td = parseTeamDetail(teamId, detailJson, scheduleDeferred.await(), memberDeferred.await())
+        // 官方 team/member 接口不稳定：巴萨等队有时只返回 manager（高层、type 空），不含教练组。
+        // 用 team/detail 的 history_coach 里 end_date 为空的现任主帅兜底，并按姓名去重。
+        if (td.members.none { it.positionGroup == "教练组" }) {
+            val headCoach = parseCurrentHeadCoach(detailJson)
+            if (headCoach != null && td.members.none { it.name == headCoach.name }) {
+                return@coroutineScope td.copy(members = td.members + headCoach)
+            }
+        }
+        td
+    }
+
+    /**
+     * 从 team/detail 的 history_coach 中提取现任主帅（end_date 为空）。
+     * 历史教练带明确离任日期，现任那条 end_date 恒为空字符串。
+     */
+    internal fun parseCurrentHeadCoach(detailJson: String?): TeamMemberItem? {
+        if (detailJson.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(detailJson) }.getOrNull() ?: return null
+        val arr = root.optJSONArray("history_coach") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if ((o.optString("end_date").orEmpty()).isNotBlank()) continue
+            val p = o.optJSONObject("person") ?: continue
+            val name = p.optString("name").trim()
+            if (name.isBlank()) continue
+            val id = p.optString("id").trim().ifBlank { p.optString("person_id").trim() }
+            return TeamMemberItem(
+                personId = id,
+                name = name,
+                number = "",
+                positionGroup = "教练组",
+                avatar = normalizeUrl(p.optString("logo")),
+                memberType = "主教练",
+                isStaff = true
+            )
+        }
+        return null
     }
 
     internal fun parseTeamDetail(
@@ -1109,21 +1197,37 @@ object DqdApi {
             for (gi in 0 until mGroups.length()) {
                 val grp = mGroups.optJSONObject(gi) ?: continue
                 val posTitle = grp.optString("title").trim()
+                val groupType = grp.optString("type").trim()
                 val arr = grp.optJSONArray("data") ?: continue
                 for (pi in 0 until arr.length()) {
                     val p = arr.optJSONObject(pi) ?: continue
                     val pn = p.optString("person_name").trim()
                     val pid = p.optString("person_id")
                     if (pn.isBlank() || pid.isBlank()) continue
+                    // 官方把教练和工作人员（队医/理疗/装备/分析师…）混在 coach/manager 组里，
+                    // 且返回不稳定：有的队给 coach 组，有的只给 manager 组（含高层、type 空）。
+                    // 分组优先级：组标题本身含「教练」→ 全组教练；否则按成员 type 含「教练」判定。
+                    val memberType = p.optString("type").trim()
+                    val isCoachTitle = posTitle.contains("教练")
+                    val isStaffGroup = isCoachTitle || groupType == "coach" || groupType == "staff" ||
+                        groupType == "manager" || posTitle.contains("工作人员") || posTitle.contains("职员")
+                    val section = when {
+                        isCoachTitle -> "教练组"
+                        !isStaffGroup -> posTitle
+                        memberType.contains("教练") -> "教练组"
+                        else -> "工作人员"
+                    }
                     members.add(
                         TeamMemberItem(
                             personId = pid,
                             name = pn,
                             number = p.optString("shirtnumber"),
-                            positionGroup = posTitle,
+                            positionGroup = section.ifBlank { "其他" },
                             avatar = normalizeUrl(p.optString("person_logo")),
                             goals = p.optString("goals"),
-                            appearances = p.optString("appearances")
+                            appearances = p.optString("appearances"),
+                            memberType = memberType,
+                            isStaff = isStaffGroup
                         )
                     )
                 }
@@ -1276,32 +1380,271 @@ object DqdApi {
         )
     }
 
-    /** 12. 球队/球员关联新闻精准聚合（并发拉取官方频道多页并按名称及常见别名匹配，按真实发布时间由新到旧排序） */
+    /**
+     * 球员逐场关键事件。
+     *
+     * 官方 lineup 接口的 events 自带 person_id（与球员主页同一 ID 体系），
+     * 一次请求即可拿到该球员本场的 进球(G)/点球(PG)/助攻(AS)/黄牌(YC)/红牌(RC) 与分钟数。
+     * 一支球队一个赛季有 30+ 场，按 6 场一批并发，避免瞬间打满连接。
+     */
+    suspend fun playerMatchEvents(
+        personId: String,
+        matchIds: List<String>
+    ): Map<String, List<PlayerMatchEvent>> = coroutineScope {
+        if (personId.isBlank() || matchIds.isEmpty()) return@coroutineScope emptyMap()
+        val result = HashMap<String, List<PlayerMatchEvent>>()
+        for (chunk in matchIds.distinct().take(60).chunked(6)) {
+            chunk.map { mid ->
+                async(Dispatchers.IO) {
+                    val body = runCatching { get("https://api.dongqiudi.com/mobile/match/lineup/$mid") }.getOrNull()
+                        ?: return@async mid to emptyList<PlayerMatchEvent>()
+                    mid to parsePlayerMatchEvents(body, personId)
+                }
+            }.forEach { result += it.await() }
+        }
+        result
+    }
+
+    internal fun parsePlayerMatchEvents(json: String, personId: String): List<PlayerMatchEvent> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val info = root.optJSONObject("info") ?: return emptyList()
+        val keep = setOf("G", "PG", "AS", "YC", "RC", "PM", "OG")
+        val out = ArrayList<PlayerMatchEvent>()
+        fun scan(section: String) {
+            val arr = info.optJSONArray(section) ?: return
+            for (i in 0 until arr.length()) {
+                val row = arr.optJSONObject(i) ?: continue
+                for (side in arrayOf("team_A", "team_B")) {
+                    val p = row.optJSONObject(side) ?: continue
+                    // 阵容里 person_id 是数字，球员主页是字符串，统一按字符串对齐
+                    if (p.optString("person_id") != personId) continue
+                    val events = p.optJSONArray("events") ?: continue
+                    for (j in 0 until events.length()) {
+                        val e = events.optJSONObject(j) ?: continue
+                        val kind = e.optString("type").uppercase(Locale.ROOT)
+                        if (kind !in keep) continue
+                        out.add(PlayerMatchEvent(e.optString("minute").trim(), kind))
+                    }
+                }
+            }
+        }
+        scan("lineup")
+        scan("sub")
+        return out.sortedBy { it.minute.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 999 }
+    }
+
+    /**
+     * 球员逐场官方评分：person/matches 接口同时给出 rating（懂球帝编辑评分）与
+     * dqd_rating（官方数据评分）。person_id 在接口里是去掉前缀的数字（50253041→253041），
+     * 但直接用完整 ID 请求也能命中；scheme 里的 game/54493506 与赛程 Match.id 完全一致。
+     * 接口共有 6 页、每页 100 场，一个赛季 30~60 场第 1 页足够覆盖。
+     */
+    suspend fun playerMatchRatings(personId: String): Map<String, PlayerMatchRating> = withContext(Dispatchers.IO) {
+        if (personId.isBlank()) return@withContext emptyMap()
+        val body = runCatching {
+            get("https://sport-data.dongqiudi.com/soccer/biz/dqd/person/matches/$personId")
+        }.getOrNull() ?: return@withContext emptyMap()
+        parsePlayerMatchRatings(body)
+    }
+
+    internal fun parsePlayerMatchRatings(json: String): Map<String, PlayerMatchRating> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyMap()
+        val arr = root.optJSONArray("matches") ?: return emptyMap()
+        val out = HashMap<String, PlayerMatchRating>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val scheme = o.optString("scheme")
+            // scheme = dongqiudi:///game/54493506 → 用完整比赛 ID 作为 key，与赛程对齐
+            val mid = Regex("""game/(\d+)""").find(scheme)?.groupValues?.getOrNull(1)
+                ?: continue
+            // match_id 字段是去掉首位 5 的短 ID，仅作兜底（如 4493506 → 54493506）
+            val fallback = o.optString("match_id").takeIf { it.isNotBlank() }?.let { "5$it" }
+            val key = if (mid.isNotBlank()) mid else fallback ?: continue
+            val rating = o.optString("rating").trim()
+            val dqd = o.optString("dqd_rating").trim()
+            if (rating.isBlank() && dqd.isBlank()) continue
+            out[key] = PlayerMatchRating(
+                rating = if (rating == "0" || rating == "0.0") "" else rating,
+                dqdRating = if (dqd == "0" || dqd == "0.0") "" else dqd
+            )
+        }
+        return out
+    }
+
+    /**
+     * 12. 球队/球员关联新闻精准聚合（并发拉取官方频道多页并按名称及常见别名匹配，按真实发布时间由新到旧排序）。
+     * 保留旧签名供其它调用点使用；首次加载默认翻 3 页，尽量召回历史相关资讯。
+     */
     suspend fun relatedNews(
         keywords: List<String>,
         extraTabIds: List<Int> = listOf(1, 253, 3, 5, 4, 6),
-        pagesPerTab: Int = 2
-    ): List<News> = coroutineScope {
-        val cleanKeys = keywords.map { it.trim() }.filter { it.length >= 2 }.distinct()
-        if (cleanKeys.isEmpty()) return@coroutineScope emptyList()
-        val pages = extraTabIds.distinct().take(6).map { tid ->
-            async(Dispatchers.IO) {
-                val p1 = runCatching { news(tid) }.getOrNull()
-                val p2 = if (pagesPerTab > 1) {
-                    p1?.nextUrl?.let { next -> runCatching { news(tid, next) }.getOrNull() }
-                } else null
-                (p1?.items.orEmpty() + p2?.items.orEmpty())
-            }
-        }.flatMap { it.await() }
+        pagesPerTab: Int = 3
+    ): List<News> = relatedNewsPage(keywords, RelatedNewsCursor(), extraTabIds, pagesPerTab).items.take(30)
 
-        pages.distinctBy { if (it.id > 0) it.id.toString() else it.title }
+    /**
+     * 关联新闻分页：按每个频道的独立 nextUrl 游标继续往后翻，支持「加载更多」持续拉历史资讯。
+     *
+     * 稳定性处理：
+     * - 每个频道独立记录游标，某频道请求失败不影响其它频道；
+     * - 单个频道的每一页都做 2 次重试（官方接口偶发 502/超时）；
+     * - 首次加载若命中条目过少，自动把该频道多翻几页，避免「没有最新就一片空白」。
+     *
+     * @param cursor 上一页返回的游标；传空游标表示从头开始
+     * @param pagesPerTab 每个频道本批最多翻几页
+     */
+    suspend fun relatedNewsPage(
+        keywords: List<String>,
+        cursor: RelatedNewsCursor = RelatedNewsCursor(),
+        extraTabIds: List<Int> = listOf(1, 253, 3, 5, 4, 6),
+        pagesPerTab: Int = 3
+    ): RelatedNewsPage = coroutineScope {
+        val cleanKeys = keywords.map { it.trim() }.filter { it.length >= 2 }.distinct()
+        if (cleanKeys.isEmpty()) return@coroutineScope RelatedNewsPage(emptyList(), cursor)
+
+        val tabs = extraTabIds.distinct().take(6)
+        val pairs = tabs.map { tid ->
+            async(Dispatchers.IO) {
+                // 该频道上次留下的下一页 URL；空游标时从频道首页开始
+                var next: String? = if (cursor.tabCursors.isEmpty()) null else cursor.tabCursors[tid]
+                val collected = ArrayList<News>()
+                val seen = HashSet<String>()
+                var exhausted = false
+                for (ignored in 0 until pagesPerTab) {
+                    if (exhausted) break
+                    // 单页 2 次重试，抵消官方偶发超时；两次都用同一个 URL
+                    val pageUrl = next
+                    var page: NewsPage? = null
+                    for (attempt in 0 until 2) {
+                        if (page != null) break
+                        page = runCatching { news(tid, pageUrl) }.getOrNull()
+                    }
+                    if (page == null) {
+                        // 两次都失败：保留当前游标，下次「加载更多」可从这里重试
+                        exhausted = true
+                        break
+                    }
+                    for (item in page.items) {
+                        val key = if (item.id > 0) item.id.toString() else item.title
+                        if (seen.add(key)) collected.add(item)
+                    }
+                    next = page.nextUrl
+                    if (next.isNullOrBlank()) exhausted = true
+                }
+                tid to (collected to next)
+            }
+        }.awaitAll()
+
+        val items = pairs.flatMap { it.second.first }
+            .distinctBy { if (it.id > 0) it.id.toString() else it.title }
             .filter { item ->
                 cleanKeys.any { kw ->
                     item.title.contains(kw, ignoreCase = true) || item.subCategory.contains(kw, ignoreCase = true)
                 }
             }
             .sortedByDescending { it.showTime }
-            .take(30)
+        val nextCursor = RelatedNewsCursor(pairs.associate { it.first to it.second.second })
+        RelatedNewsPage(items, nextCursor)
+    }
+
+    /**
+     * 官方 App 同款「动态」接口 —— 按实体 ID 精准拉取球队/球员资讯，替代关键词碰运气。
+     *
+     * GET https://api.dongqiudi.com/v3/archive/app/channel/feeds?id={实体ID}&type=team|person&...
+     * 返回 data.articles（结构与资讯流一致）+ data.next（下一页完整 URL）。
+     * 实测拉菲尼亚 personId=50253041 返回 20 条精准资讯（含「拉菲尼亚30岁生日领跑西甲射手榜」等），
+     * 而关键词匹配在 624 条资讯流里命中 0 条 —— 这是官方动态准确、我们之前不准的根本原因。
+     *
+     * @param entityId 球队 ID 或球员 personId（官方 5000xxxx / 502xxxxx 体系）
+     * @param type "person" 或 "team"
+     * @param nextUrl 传 data.next 续拉下一页；首屏传 null
+     */
+    suspend fun entityFeeds(
+        entityId: String,
+        type: String,
+        nextUrl: String? = null
+    ): RelatedNewsPage = withContext(Dispatchers.IO) {
+        if (entityId.isBlank()) return@withContext RelatedNewsPage(emptyList(), RelatedNewsCursor(directMode = true))
+        val url = nextUrl?.takeIf { it.startsWith("http") }
+            ?: buildEntityFeedsUrl(entityId, type)
+        val body = runCatching { get(url) }.getOrNull()
+            ?: return@withContext RelatedNewsPage(emptyList(), RelatedNewsCursor(directMode = true))
+        parseEntityFeeds(body)
+    }
+
+    private fun buildEntityFeedsUrl(entityId: String, type: String): String =
+        "https://api.dongqiudi.com/v3/archive/app/channel/feeds?id=$entityId&type=$type" +
+            "&version=444&platform=android&isDarkMode=0&android-channel=website&isTeenager=0&device_glb_type=1"
+
+    internal fun parseEntityFeeds(json: String): RelatedNewsPage {
+        val root = runCatching { JSONObject(json) }.getOrNull()
+            ?: return RelatedNewsPage(emptyList(), RelatedNewsCursor(directMode = true))
+        if (root.optInt("code", -1) != 0) return RelatedNewsPage(emptyList(), RelatedNewsCursor(directMode = true))
+        val data = root.optJSONObject("data")
+            ?: return RelatedNewsPage(emptyList(), RelatedNewsCursor(directMode = true))
+        // data.articles 结构与资讯流一致，直接把 data 对象喂给 parseNewsPage 复用解析（它读取 articles 数组）
+        val page = parseNewsPage(data.toString())
+        val next = data.optString("next").takeIf { it.startsWith("http") }
+        return RelatedNewsPage(
+            page.items.sortedByDescending { it.showTime },
+            RelatedNewsCursor(directNext = next, directMode = true)
+        )
+    }
+
+    /**
+     * 球队 / 球员主页「新闻」标签的数据源。
+     *
+     * 只按频道标题关键词召回会因「巴塞罗那 vs 巴萨」「皇家马德里 vs 皇马」这类简称差异漏掉大量资讯。
+     * 这里把 teamKeywords 展开的别名并入频道聚合，统一按发布时间倒序。
+     * 注：官方搜索接口的 news 数组对任何关键词都返回空，已移除该无效补充源，减少无谓请求。
+     * @param name 官方全称（如 巴塞罗那）
+     * @param fallback 调用方传入的显示名（可能本身就是简称，如 巴萨）
+     */
+    suspend fun relatedNewsForEntity(
+        name: String,
+        fallback: String = "",
+        cursor: RelatedNewsCursor = RelatedNewsCursor()
+    ): RelatedNewsPage = coroutineScope {
+        val kws = (teamKeywords(name) + teamKeywords(fallback)).distinct()
+        val page = runCatching { relatedNewsPage(kws, cursor) }.getOrNull()
+        val merged = page?.items.orEmpty()
+            .distinctBy { if (it.id > 0) it.id.toString() else it.title }
+            .sortedByDescending { it.showTime }
+        RelatedNewsPage(merged, page?.cursor ?: cursor)
+    }
+
+    /**
+     * 球员主页「新闻」数据源 —— 解决「拉菲尼亚等球员直接按名字召回恒为空」的问题。
+     *
+     * 官方没有按 personId 拉资讯的接口，资讯流的标题/描述也很少写球员全名（实测 624 条里拉菲尼亚 0 命中），
+     * 因此改用「球员名 + 所属球队别名」一起召回：球员新闻必然涉及所属球队，至少能保证有稳定内容；
+     * 排序上把直接命中球员名的排在最前，其余球队资讯按时间倒序填充，兼顾相关性与数量稳定。
+     *
+     * @param playerName 球员名（如 拉菲尼亚）
+     * @param fallback 显示名兜底
+     * @param teamName 所属球队（如 巴塞罗那），用于别名展开保底召回
+     */
+    suspend fun relatedNewsForPlayer(
+        playerName: String,
+        fallback: String = "",
+        teamName: String = "",
+        cursor: RelatedNewsCursor = RelatedNewsCursor()
+    ): RelatedNewsPage = coroutineScope {
+        val personKeys = (teamKeywords(playerName) + teamKeywords(fallback))
+            .distinct().filter { it.length >= 2 }
+        val teamKeys = teamKeywords(teamName).distinct().filter { it.length >= 2 }
+        // 球员名 + 球队别名一起召回；去重后按「球员名精确命中优先、其次时间倒序」排列
+        val allKeys = (personKeys + teamKeys).distinct()
+        if (allKeys.isEmpty()) return@coroutineScope RelatedNewsPage(emptyList(), cursor)
+        val page = runCatching { relatedNewsPage(allKeys, cursor) }.getOrNull()
+        val personSet = personKeys.toSet()
+        val merged = page?.items.orEmpty()
+            .distinctBy { if (it.id > 0) it.id.toString() else it.title }
+            .sortedWith(
+                compareByDescending<News> { n ->
+                    personSet.any { kw -> n.title.contains(kw, ignoreCase = true) }
+                }.thenByDescending { it.showTime }
+            )
+        RelatedNewsPage(merged, page?.cursor ?: cursor)
     }
 
     /**

@@ -61,7 +61,9 @@ import kotlinx.coroutines.launch
 fun SearchScreen(
     initialQuery: String = "",
     onBack: () -> Unit,
-    onOpenArticle: (News) -> Unit
+    onOpenArticle: (News) -> Unit,
+    onOpenTeam: (teamId: String, teamName: String) -> Unit = { _, _ -> },
+    onOpenPlayer: (playerId: String, playerName: String) -> Unit = { _, _ -> }
 ) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf(initialQuery) }
@@ -201,6 +203,7 @@ fun SearchScreen(
                                     Modifier
                                         .fillMaxWidth()
                                         .background(DqdColors.Card)
+                                        .clickable(enabled = t.teamId.isNotBlank()) { onOpenTeam(t.teamId, t.name) }
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -242,6 +245,7 @@ fun SearchScreen(
                                     Modifier
                                         .fillMaxWidth()
                                         .background(DqdColors.Card)
+                                        .clickable(enabled = p.playerId.isNotBlank()) { onOpenPlayer(p.playerId, p.name) }
                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {

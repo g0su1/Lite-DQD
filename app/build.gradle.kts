@@ -12,8 +12,8 @@ android {
         applicationId = "com.whh11.dqdlite"
         minSdk = 24
         targetSdk = 35
-        versionCode = 45
-        versionName = "3.8.1"
+        versionCode = 46
+        versionName = "3.9.0"
         // 仅保留 arm64-v8a（骁龙 8 Elite 等 armv8 芯片）
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -48,8 +48,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import org.json.JSONObject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +77,70 @@ import com.whh11.dqdlite.data.SportCategory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/**
+ * 资讯列表 / 焦点赛事的持久化 Saver。
+ *
+ * 进入文章详情时 NavHost 会销毁首页组合，LazyListState 自身是 rememberSaveable 能记住滚动下标，
+ * 但列表数据若用 remember 则会清空重建 → 返回时滚动下标还在、内容却只剩第一页，位置就会错乱。
+ * 因此把列表数据一并 save 进 Bundle，做到「位置与内容」同步恢复。
+ */
+private val NewsListSaver = listSaver<List<News>, String>(
+    save = { list -> list.map { n ->
+        JSONObject().apply {
+            put("id", n.id); put("title", n.title); put("thumb", n.thumb)
+            put("category", n.category); put("subCategory", n.subCategory)
+            put("comments", n.comments); put("showTime", n.showTime)
+            put("sortTimestamp", n.sortTimestamp); put("isVideo", n.isVideo)
+            put("isTop", n.isTop); put("author", n.author); put("url", n.url)
+        }.toString()
+    } },
+    restore = { list -> list.mapNotNull { s ->
+        runCatching {
+            val o = JSONObject(s)
+            News(
+                id = o.optLong("id"), title = o.optString("title"),
+                thumb = o.optString("thumb").takeIf { it.isNotBlank() },
+                category = o.optString("category"), subCategory = o.optString("subCategory"),
+                comments = o.optInt("comments"), showTime = o.optLong("showTime"),
+                sortTimestamp = o.optLong("sortTimestamp"), isVideo = o.optBoolean("isVideo"),
+                isTop = o.optBoolean("isTop"), author = o.optString("author"), url = o.optString("url")
+            )
+        }.getOrNull()
+    } }
+)
+
+private val MatchListSaver = listSaver<List<Match>, String>(
+    save = { list -> list.map { m ->
+        JSONObject().apply {
+            put("id", m.id); put("teamAId", m.teamAId); put("teamBId", m.teamBId)
+            put("teamA", m.teamA); put("teamB", m.teamB); put("logoA", m.logoA); put("logoB", m.logoB)
+            put("scoreA", m.scoreA); put("scoreB", m.scoreB)
+            put("halfScoreA", m.halfScoreA); put("halfScoreB", m.halfScoreB)
+            put("status", m.status); put("period", m.period)
+            put("competition", m.competition); put("competitionColor", m.competitionColor)
+            put("startPlay", m.startPlay); put("timeUtc", m.timeUtc); put("category", m.category)
+        }.toString()
+    } },
+    restore = { list -> list.mapNotNull { s ->
+        runCatching {
+            val o = JSONObject(s)
+            Match(
+                id = o.optString("id"), teamAId = o.optString("teamAId"), teamBId = o.optString("teamBId"),
+                teamA = o.optString("teamA"), teamB = o.optString("teamB"),
+                logoA = o.optString("logoA").takeIf { it.isNotBlank() },
+                logoB = o.optString("logoB").takeIf { it.isNotBlank() },
+                scoreA = o.optString("scoreA"), scoreB = o.optString("scoreB"),
+                halfScoreA = o.optString("halfScoreA"), halfScoreB = o.optString("halfScoreB"),
+                status = o.optString("status"), period = o.optString("period"),
+                competition = o.optString("competition"),
+                competitionColor = o.optString("competitionColor").takeIf { it.isNotBlank() },
+                startPlay = o.optString("startPlay"), timeUtc = o.optString("timeUtc"),
+                category = o.optString("category")
+            )
+        }.getOrNull()
+    } }
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewsHomeTab(
@@ -96,10 +162,15 @@ fun NewsHomeTab(
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     // 纯粹模式会移除篮球/体坛/电竞栏目，防止保存的旧索引越界
     val safeTabIndex = tabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
-    var items by remember { mutableStateOf<List<News>>(emptyList()) }
-    var nextUrl by remember { mutableStateOf<String?>(null) }
-    var focusMatches by remember { mutableStateOf<List<Match>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    val itemsState = rememberSaveable(stateSaver = NewsListSaver) { mutableStateOf<List<News>>(emptyList()) }
+    var items by itemsState
+    var nextUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    val focusMatchesState = rememberSaveable(stateSaver = MatchListSaver) { mutableStateOf<List<Match>>(emptyList()) }
+    var focusMatches by focusMatchesState
+    // 记录「当前列表数据属于哪个 tab + 模式」。从文章详情返回时若仍一致且已有数据，跳过重新加载以保住滚动位置。
+    var loadedStateKey by rememberSaveable { mutableStateOf("") }
+    val currentStateKey = "$safeTabIndex|$pureMode"
+    var loading by remember { mutableStateOf(items.isEmpty()) }
     var refreshing by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -182,9 +253,16 @@ fun NewsHomeTab(
         focusMatches = emptyList()
     }
 
-    LaunchedEffect(safeTabIndex, pureMode) {
+    LaunchedEffect(currentStateKey) {
+        // 从文章/比赛详情返回：tab 与模式都没变且列表数据已随组合恢复 → 直接复用，
+        // 保住 LazyListState 记住的滚动下标，避免「加载第一页 + 滚到旧位置」造成跳位。
+        if (loadedStateKey == currentStateKey && items.isNotEmpty()) {
+            loading = false
+            return@LaunchedEffect
+        }
         items = emptyList()
         nextUrl = null
+        loadedStateKey = currentStateKey
         loadInitial(isRefresh = false)
     }
 

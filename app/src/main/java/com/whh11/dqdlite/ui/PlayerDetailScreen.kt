@@ -2,6 +2,7 @@ package com.whh11.dqdlite.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,8 +51,13 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.data.DqdApi
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.PlayerDetail
+import com.whh11.dqdlite.data.PlayerMatchEvent
+import com.whh11.dqdlite.data.PlayerMatchRating
+import com.whh11.dqdlite.data.RelatedNewsCursor
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -67,8 +75,14 @@ fun PlayerDetailScreen(
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<PlayerDetail?>(null) }
     var relatedNews by remember { mutableStateOf<List<News>>(emptyList()) }
+    var newsCursor by remember { mutableStateOf(RelatedNewsCursor()) }
     var teamSchedule by remember { mutableStateOf<List<Match>>(emptyList()) }
+    var matchEvents by remember { mutableStateOf<Map<String, List<PlayerMatchEvent>>>(emptyMap()) }
+    var matchRatings by remember { mutableStateOf<Map<String, PlayerMatchRating>>(emptyMap()) }
+    var eventsLoading by remember { mutableStateOf(false) }
     var newsLoading by remember { mutableStateOf(true) }
+    var newsMoreLoading by remember { mutableStateOf(false) }
+    var newsKeywords by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var subTab by remember { mutableIntStateOf(0) } // 0=资料特点, 1=新闻, 2=赛程, 3=履历转会
@@ -81,13 +95,29 @@ fun PlayerDetailScreen(
                 detail = pd
                 loading = false
                 newsLoading = true
-                relatedNews = runCatching {
-                    DqdApi.relatedNews(listOf(pd.name, fallbackName))
-                }.getOrDefault(emptyList())
-                if (pd.teamId.isNotBlank()) {
-                    teamSchedule = runCatching { DqdApi.teamDetail(pd.teamId).schedule }.getOrDefault(emptyList())
+                newsKeywords = listOf(pd.name, fallbackName, pd.teamName).distinct()
+                // 主源：官方 App 同款动态接口，按 personId 精准拉取；空结果降级到关键词+球队召回
+                val official = runCatching { DqdApi.entityFeeds(personId, "person") }.getOrNull()
+                val page = if (official != null && official.items.isNotEmpty()) {
+                    official
+                } else {
+                    runCatching { DqdApi.relatedNewsForPlayer(pd.name, fallbackName, pd.teamName) }.getOrNull()
                 }
+                relatedNews = page?.items.orEmpty()
+                newsCursor = page?.cursor ?: RelatedNewsCursor()
                 newsLoading = false
+                if (pd.teamId.isNotBlank()) {
+                    val sched = runCatching { DqdApi.teamDetail(pd.teamId).schedule }.getOrDefault(emptyList())
+                    teamSchedule = sched
+                    // 关键事件逐场拉取（每场一次 lineup，6 场一批并发）
+                    eventsLoading = true
+                    matchEvents = runCatching {
+                        DqdApi.playerMatchEvents(personId, sched.filter { it.isPlayed }.map { it.id })
+                    }.getOrDefault(emptyMap())
+                    // 官方评分走 person/matches，一次请求拿全赛季（含赛程里没有的场次）
+                    matchRatings = runCatching { DqdApi.playerMatchRatings(personId) }.getOrDefault(emptyMap())
+                    eventsLoading = false
+                }
             }
             .onFailure {
                 error = it.message ?: "球员主页加载失败"
@@ -97,6 +127,35 @@ fun PlayerDetailScreen(
     }
 
     LaunchedEffect(personId) { load() }
+
+    // 加载更多球员关联新闻
+    suspend fun loadMoreNews() {
+        if (newsMoreLoading || !newsCursor.hasMore || newsKeywords.isEmpty()) return
+        newsMoreLoading = true
+        val page = if (newsCursor.directMode) {
+            // 官方动态接口分页：直接走 data.next
+            runCatching { DqdApi.entityFeeds(personId, "person", newsCursor.directNext) }.getOrNull()
+        } else {
+            runCatching {
+                DqdApi.relatedNewsForPlayer(
+                    playerName = newsKeywords.getOrNull(0).orEmpty(),
+                    fallback = newsKeywords.getOrNull(1).orEmpty(),
+                    teamName = newsKeywords.getOrNull(2).orEmpty(),
+                    cursor = newsCursor
+                )
+            }.getOrNull()
+        }
+        if (page != null) {
+            val existing = relatedNews.map { if (it.id > 0) it.id.toString() else it.title }.toSet()
+            val added = page.items.filter {
+                val key = if (it.id > 0) it.id.toString() else it.title
+                key !in existing
+            }
+            if (added.isNotEmpty()) relatedNews = relatedNews + added
+            newsCursor = page.cursor
+        }
+        newsMoreLoading = false
+    }
 
     Column(
         Modifier
@@ -183,16 +242,35 @@ fun PlayerDetailScreen(
         }
         HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
 
-        when {
-            loading -> LoadingBox()
-            error != null && detail == null -> ErrorRetryBox(error!!, onRetry = { scope.launch { load() } })
-            else -> {
-                val pd = detail!!
-                when (subTab) {
-                    0 -> PlayerProfileTab(pd)
-                    1 -> PlayerNewsTab(newsLoading, relatedNews, pd.name, onOpenArticle)
-                    2 -> PlayerScheduleTab(teamSchedule, pd.teamName, onOpenMatch)
-                    else -> PlayerCareerTab(pd, onOpenTeam)
+        Box(
+            Modifier
+                .fillMaxSize()
+                // 资料特点 / 新闻 / 赛程 / 履历，左右滑动切换
+                .then(
+                    swipeToSwitchTab(
+                        canPrev = subTab > 0,
+                        canNext = subTab < 3,
+                        onPrev = { subTab = (subTab - 1).coerceAtLeast(0) },
+                        onNext = { subTab = (subTab + 1).coerceAtMost(3) }
+                    )
+                )
+        ) {
+            when {
+                loading -> LoadingBox()
+                error != null && detail == null -> ErrorRetryBox(error!!, onRetry = { scope.launch { load() } })
+                else -> {
+                    val pd = detail!!
+                    when (subTab) {
+                        0 -> PlayerProfileTab(pd)
+                        1 -> PlayerNewsTab(
+                            newsLoading, relatedNews, pd.name, onOpenArticle,
+                            newsMoreLoading, newsCursor.hasMore
+                        ) { scope.launch { loadMoreNews() } }
+                        2 -> PlayerScheduleTab(
+                            teamSchedule, matchEvents, matchRatings, eventsLoading, pd.teamName, onOpenMatch
+                        )
+                        else -> PlayerCareerTab(pd, onOpenTeam)
+                    }
                 }
             }
         }
@@ -298,38 +376,76 @@ private fun PlayerProfileTab(pd: PlayerDetail) {
 }
 
 @Composable
-private fun PlayerNewsTab(loading: Boolean, list: List<News>, playerName: String, onOpenArticle: (News) -> Unit) {
+private fun PlayerNewsTab(
+    loading: Boolean,
+    list: List<News>,
+    playerName: String,
+    onOpenArticle: (News) -> Unit,
+    moreLoading: Boolean = false,
+    hasMore: Boolean = false,
+    onLoadMore: () -> Unit = {}
+) {
     when {
         loading -> LoadingBox()
         list.isEmpty() -> EmptyBox("近期频道中暂无「$playerName」相关新闻")
         else -> LazyColumn(
             Modifier
                 .fillMaxSize()
-                .navigationBarsPadding()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(bottom = 20.dp)
         ) {
             items(list, key = { "${it.id}_${it.title}" }) { item ->
                 NewsRowItem(item, onClick = { onOpenArticle(item) })
                 HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
             }
+            item(key = "load_more") {
+                NewsLoadMoreRow(moreLoading, hasMore, onLoadMore)
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PlayerScheduleTab(schedule: List<Match>, teamName: String, onOpenMatch: (String) -> Unit) {
+private fun PlayerScheduleTab(
+    schedule: List<Match>,
+    matchEvents: Map<String, List<PlayerMatchEvent>>,
+    matchRatings: Map<String, PlayerMatchRating>,
+    eventsLoading: Boolean,
+    teamName: String,
+    onOpenMatch: (String) -> Unit
+) {
     if (schedule.isEmpty()) {
         EmptyBox(if (teamName.isBlank()) "暂无所属球队赛程" else "暂无 $teamName 的本赛季赛程")
         return
     }
-    val ordered = remember(schedule) {
-        schedule.filter { !it.isPlayed } + schedule.filter { it.isPlayed }.reversed()
+    // 与比赛页/球队页一致：由早到晚正序，最近完赛一场默认落在屏幕中部
+    val ordered = remember(schedule) { MatchTime.orderAscending(schedule) }
+    val anchorIndex = remember(ordered) { MatchTime.anchorIndexOf(ordered) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(anchorIndex, ordered.size) {
+        if (ordered.isEmpty()) return@LaunchedEffect
+        listState.scrollToItem(anchorIndex)
+        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
+        listState.scrollBy(-viewport / 2f)
     }
     LazyColumn(
         Modifier
             .fillMaxSize()
             .navigationBarsPadding(),
+        state = listState,
         contentPadding = PaddingValues(vertical = 8.dp)
     ) {
+        if (eventsLoading) {
+            item(key = "events_loading") {
+                Text(
+                    "关键事件载入中…",
+                    color = DqdColors.TextTertiary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+        }
         items(ordered, key = { it.id }) { m ->
             Row(
                 Modifier
@@ -354,9 +470,67 @@ private fun PlayerScheduleTab(schedule: List<Match>, teamName: String, onOpenMat
                 )
                 Text(m.teamB, color = DqdColors.TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             }
+            // 本场官方评分 + 关键事件：评分来自 person/matches，事件来自 lineup 按 person_id 精确匹配
+            val events = matchEvents[m.id].orEmpty()
+            val rating = matchRatings[m.id]
+            if (events.isNotEmpty() || (rating != null && rating.hasRating)) {
+                FlowRow(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(DqdColors.Card)
+                        .padding(start = 14.dp, end = 14.dp, bottom = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (rating != null && rating.hasRating) {
+                        // 评分：官方数据分（dqd_rating）为主，懂球帝编辑分（rating）为辅
+                        listOfNotNull(
+                            rating.dqdRating.takeIf { it.isNotBlank() }?.let { "评分 $it" to DqdColors.Primary },
+                            rating.rating.takeIf { it.isNotBlank() }?.let { "编辑 $it" to DqdColors.Amber }
+                        ).forEach { (label, color) ->
+                            Text(
+                                label,
+                                color = color,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(color.copy(alpha = 0.12f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    events.forEach { e ->
+                        val (label, color) = eventVisual(e)
+                        Text(
+                            "${e.minute}' $label",
+                            color = color,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(color.copy(alpha = 0.12f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
             HorizontalDivider(thickness = 0.5.dp, color = DqdColors.Divider)
         }
     }
+}
+
+/** 官方事件代码 → 中文标签与配色 */
+@Composable
+private fun eventVisual(e: PlayerMatchEvent): Pair<String, androidx.compose.ui.graphics.Color> = when (e.kind) {
+    "G" -> "进球" to DqdColors.Primary
+    "PG" -> "点球" to DqdColors.Primary
+    "AS" -> "助攻" to DqdColors.Amber
+    "YC" -> "黄牌" to DqdColors.Amber
+    "RC" -> "红牌" to DqdColors.Red
+    "PM" -> "罚失点球" to DqdColors.TextTertiary
+    "OG" -> "乌龙" to DqdColors.Red
+    else -> e.kind to DqdColors.TextTertiary
 }
 
 @Composable

@@ -95,6 +95,12 @@ fun ArticleDetailScreen(
     var commentsError by remember { mutableStateOf<String?>(null) }
     var loadingMoreComments by remember { mutableStateOf(false) }
 
+    // 评论回复：当前展开的评论 id + 每条评论的回复列表/游标/加载态
+    var expandedReplyId by remember { mutableStateOf<String?>(null) }
+    var repliesMap by remember { mutableStateOf<Map<String, List<CommentItem>>>(emptyMap()) }
+    var replyNextMap by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
+    var replyLoadingMap by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+
     var viewerImageUrl by remember { mutableStateOf<String?>(null) }
 
     val favorites by LocalStore.favorites.collectAsState()
@@ -114,6 +120,42 @@ fun ArticleDetailScreen(
                 commentsError = it.message ?: "评论加载失败"
             }
         commentsLoading = false
+    }
+
+    /** 展开某条评论的回复：首次点开拉取，已展开再点则收起 */
+    suspend fun toggleReplies(commentId: String) {
+        if (expandedReplyId == commentId) {
+            expandedReplyId = null
+            return
+        }
+        expandedReplyId = commentId
+        if (repliesMap.containsKey(commentId)) return
+        replyLoadingMap = replyLoadingMap + (commentId to true)
+        runCatching { DqdApi.commentReplies(commentId) }
+            .onSuccess { page ->
+                repliesMap = repliesMap + (commentId to page.replies)
+                replyNextMap = replyNextMap + (commentId to page.nextUrl)
+            }
+            .onFailure {
+                repliesMap = repliesMap + (commentId to emptyList())
+                replyNextMap = replyNextMap + (commentId to null)
+            }
+        replyLoadingMap = replyLoadingMap - commentId
+    }
+
+    /** 加载某条评论的更多回复 */
+    suspend fun loadMoreReplies(commentId: String) {
+        val next = replyNextMap[commentId] ?: return
+        if (replyLoadingMap[commentId] == true) return
+        replyLoadingMap = replyLoadingMap + (commentId to true)
+        runCatching { DqdApi.commentReplies(commentId, nextUrl = next) }
+            .onSuccess { page ->
+                val seen = repliesMap[commentId].orEmpty().map { it.id }.toHashSet()
+                val added = page.replies.filter { it.id !in seen }
+                if (added.isNotEmpty()) repliesMap = repliesMap + (commentId to (repliesMap[commentId].orEmpty() + added))
+                replyNextMap = replyNextMap + (commentId to if (added.isEmpty()) null else page.nextUrl)
+            }
+        replyLoadingMap = replyLoadingMap - commentId
     }
 
     suspend fun loadAll() {
@@ -377,7 +419,20 @@ fun ArticleDetailScreen(
                             CommentSectionHeader("精彩热评", hotComments.size, accent = DqdColors.Red)
                         }
                         items(hotComments, key = { "hot_${it.id}" }) { c ->
-                            CommentCardRow(c)
+                            CommentCardRow(
+                                c,
+                                onToggleReplies = { scope.launch { toggleReplies(c.id) } },
+                                repliesExpanded = expandedReplyId == c.id
+                            )
+                            if (expandedReplyId == c.id) {
+                                ReplyBlock(
+                                    commentId = c.id,
+                                    replies = repliesMap[c.id].orEmpty(),
+                                    loading = replyLoadingMap[c.id] == true,
+                                    hasMore = !replyNextMap[c.id].isNullOrBlank(),
+                                    onLoadMore = { scope.launch { loadMoreReplies(c.id) } }
+                                )
+                            }
                             HorizontalDivider(
                                 Modifier.padding(start = 54.dp, end = 16.dp),
                                 thickness = 0.5.dp,
@@ -438,7 +493,20 @@ fun ArticleDetailScreen(
                         }
                     } else {
                         items(comments, key = { "all_${it.id}" }) { c ->
-                            CommentCardRow(c)
+                            CommentCardRow(
+                                c,
+                                onToggleReplies = { scope.launch { toggleReplies(c.id) } },
+                                repliesExpanded = expandedReplyId == c.id
+                            )
+                            if (expandedReplyId == c.id) {
+                                ReplyBlock(
+                                    commentId = c.id,
+                                    replies = repliesMap[c.id].orEmpty(),
+                                    loading = replyLoadingMap[c.id] == true,
+                                    hasMore = !replyNextMap[c.id].isNullOrBlank(),
+                                    onLoadMore = { scope.launch { loadMoreReplies(c.id) } }
+                                )
+                            }
                             HorizontalDivider(
                                 Modifier.padding(start = 54.dp, end = 16.dp),
                                 thickness = 0.5.dp,
@@ -521,7 +589,11 @@ private fun CommentSectionHeader(title: String, count: Int, accent: Color) {
 }
 
 @Composable
-private fun CommentCardRow(c: CommentItem) {
+private fun CommentCardRow(
+    c: CommentItem,
+    onToggleReplies: () -> Unit = {},
+    repliesExpanded: Boolean = false
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -611,8 +683,101 @@ private fun CommentCardRow(c: CommentItem) {
                 Text(c.time, color = DqdColors.TextTertiary, fontSize = 11.sp)
                 if (c.replyCount > 0) {
                     Spacer(Modifier.width(10.dp))
-                    Text("${c.replyCount} 条回复", color = DqdColors.Primary, fontSize = 11.sp)
+                    Row(
+                        Modifier.clickable { onToggleReplies() },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (repliesExpanded) "收起回复" else "${c.replyCount} 条回复",
+                            color = DqdColors.Primary,
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            if (repliesExpanded) "▴" else "▾",
+                            color = DqdColors.Primary,
+                            fontSize = 9.sp,
+                            modifier = Modifier.padding(start = 3.dp)
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+/** 评论回复展开块：缩进展示回复列表，底部支持加载更多 */
+@Composable
+private fun ReplyBlock(
+    commentId: String,
+    replies: List<CommentItem>,
+    loading: Boolean,
+    hasMore: Boolean,
+    onLoadMore: () -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 54.dp, end = 16.dp, top = 2.dp, bottom = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(DqdColors.SurfaceHigh)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        when {
+            loading && replies.isEmpty() -> Text(
+                "回复加载中…", color = DqdColors.TextTertiary, fontSize = 12.sp,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
+            replies.isEmpty() -> Text(
+                "暂无回复", color = DqdColors.TextTertiary, fontSize = 12.sp,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
+            else -> replies.forEach { r ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 5.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Text(
+                        r.userName,
+                        color = DqdColors.Primary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                    Column(Modifier.weight(1f)) {
+                        if (r.quoteContent.isNotBlank()) {
+                            Text(
+                                "回复 @${r.quoteUser.ifBlank { "" }}：${r.quoteContent}",
+                                color = DqdColors.TextTertiary,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(r.content, color = DqdColors.TextPrimary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                        Text(r.time, color = DqdColors.TextTertiary, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                    }
+                }
+            }
+        }
+        if (replies.isNotEmpty() && (hasMore || loading)) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !loading && hasMore) { onLoadMore() }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    when {
+                        loading -> "加载中…"
+                        hasMore -> "查看更多回复 ▾"
+                        else -> ""
+                    },
+                    color = DqdColors.Primary,
+                    fontSize = 11.5.sp
+                )
             }
         }
     }

@@ -15,6 +15,23 @@ import java.util.TimeZone
  */
 object MatchTime {
 
+    /**
+     * 赛程统一正序：上方是历史、下方是未来（比赛页同款）。
+     * startPlay 已换成北京时间墙钟，字典序即时间序；id 只用于同时间的稳定排序。
+     */
+    fun orderAscending(matches: List<Match>): List<Match> =
+        matches.sortedWith(compareBy({ it.startPlay }, { it.id }))
+
+    /**
+     * 默认锚点：最后一场已结束的比赛。整页滚动到它附近，
+     * 这样打开赛程时「刚踢完的那场」就在屏幕中间，上翻历史、下翻未来。
+     */
+    fun anchorIndexOf(ordered: List<Match>): Int {
+        val lastPlayed = ordered.indexOfLast { it.isPlayed }
+        if (lastPlayed >= 0) return lastPlayed
+        return ordered.indexOfFirst { !it.isPlayed }.takeIf { it >= 0 } ?: 0
+    }
+
     private const val TZ_BJ = "Asia/Shanghai"
     private const val TZ_UTC = "UTC"
 

@@ -191,17 +191,7 @@ fun NewsRowItem(
                     MiniBadge("视频", DqdColors.Primary)
                     Spacer(Modifier.width(6.dp))
                 }
-                val tag = news.subCategory.ifBlank { news.category }
-                if (tag.isNotBlank() && !news.isTop) {
-                    Text(
-                        tag,
-                        color = DqdColors.TextTertiary,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.width(8.dp))
-                }
+                // 联赛/分类标签过长（官方返回的是数组字符串），排版难看，统一隐藏
                 if (news.showTime > 0L) {
                     Text(relTime(news.showTime), color = DqdColors.TextTertiary, fontSize = 11.5.sp)
                 }

@@ -25,6 +25,28 @@ data class NewsPage(
     val nextUrl: String?
 )
 
+/** 关联新闻分页游标：每个频道的下一页 URL（null 表示该频道已无更多） */
+data class RelatedNewsCursor(
+    val tabCursors: Map<Int, String?> = emptyMap(),
+    /** 官方 v3 实体动态接口的下一页 URL；directMode=true 时分页只走它 */
+    val directNext: String? = null,
+    val directMode: Boolean = false
+) {
+    /** 空游标表示尚未加载过；非空时任一频道还有下一页即可继续 */
+    val hasMore: Boolean
+        get() = if (directMode) {
+            tabCursors.isEmpty() || tabCursors.values.any { it != null } || directNext != null
+        } else {
+            tabCursors.isEmpty() || tabCursors.values.any { it != null }
+        }
+}
+
+/** 关联新闻分页结果 */
+data class RelatedNewsPage(
+    val items: List<News>,
+    val cursor: RelatedNewsCursor
+)
+
 sealed class ContentBlock {
     data class Heading(val text: String) : ContentBlock()
     data class Paragraph(val text: String) : ContentBlock()
@@ -82,6 +104,12 @@ data class CommentPage(
     val hotComments: List<CommentItem>,
     val comments: List<CommentItem>,
     val total: Int,
+    val nextUrl: String?
+)
+
+/** 单条评论下的回复分页（接口 /v2/comment/{id}/reply） */
+data class ReplyPage(
+    val replies: List<CommentItem>,
     val nextUrl: String?
 )
 
@@ -254,8 +282,29 @@ data class TeamMemberItem(
     val positionGroup: String,
     val avatar: String?,
     val goals: String = "",
-    val appearances: String = ""
+    val appearances: String = "",
+    /** 官方细分类：教练 / 助理教练 / 体能教练 / 队医 …… */
+    val memberType: String = "",
+    /** 教练与工作人员没有球员主页，列表里不响应跳转 */
+    val isStaff: Boolean = false
 )
+
+/** 球员某场比赛的关键事件（进球/助攻/点球/红黄牌），minute 为官方倒计时分钟 */
+data class PlayerMatchEvent(
+    val minute: String,
+    val kind: String
+)
+
+/**
+ * 球员某场比赛的官方评分。
+ * rating=懂球帝编辑评分，dqdRating=官方数据评分（均来自 person/matches 接口）。
+ */
+data class PlayerMatchRating(
+    val rating: String = "",
+    val dqdRating: String = ""
+) {
+    val hasRating: Boolean get() = rating.isNotBlank() || dqdRating.isNotBlank()
+}
 
 data class TeamDetail(
     val teamId: String,

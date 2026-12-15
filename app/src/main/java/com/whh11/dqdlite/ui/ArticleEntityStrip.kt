@@ -5,7 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,8 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -35,6 +34,7 @@ import com.whh11.dqdlite.data.ArticleEntity
  * 点一下直接进原生球队页 / 球员页，省掉「返回搜索再找」的来回。
  * 放在正文下方、评论区上方。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ArticleEntityStrip(
     entities: List<ArticleEntity>,
@@ -61,11 +61,13 @@ internal fun ArticleEntityStrip(
             Text("点按查看主页", color = DqdColors.TextTertiary, fontSize = 10.sp)
         }
         Spacer(Modifier.height(7.dp))
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // 多行自适应换行：实体多时长按单行横向滚动会漏看后面几个，改为 FlowRow 全部展开
+        FlowRow(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            items(entities, key = { "${it.kind}_${it.id}" }) { e ->
+            entities.forEach { e ->
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(50))

@@ -294,6 +294,12 @@ private fun DqdAppRoot() {
                     } else {
                         navController.navigate("web?url=${enc(news.webUrl)}&title=${enc(news.title)}")
                     }
+                },
+                onOpenTeam = { tid, name ->
+                    if (tid.isNotBlank()) navController.navigate("team/$tid?name=${enc(name)}")
+                },
+                onOpenPlayer = { pid, name ->
+                    if (pid.isNotBlank()) navController.navigate("player/$pid?name=${enc(name)}")
                 }
             )
         }
