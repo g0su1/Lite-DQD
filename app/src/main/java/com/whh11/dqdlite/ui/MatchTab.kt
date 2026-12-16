@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -52,7 +51,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,7 +69,6 @@ import com.whh11.dqdlite.data.Match
 import com.whh11.dqdlite.data.SportCategory
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -190,12 +187,10 @@ fun MatchTab(
     val followedKey = followed.map { it.teamId }.distinct().joinToString(",")
     LaunchedEffect(safeCatIndex, pureMode, followedKey) { load() }
 
-    // 首次进入/切换分类后，把「最新完赛」定位到屏幕中部：往上刷是之前的比赛，往下刷是即将进行的比赛
+    // 首次进入/切换分类后，把最新一场比赛定位为列表第一条（不再居中）
     LaunchedEffect(anchorIndex, rows.size, safeCatIndex) {
         if (rows.isEmpty() || anchorIndex < 0) return@LaunchedEffect
         listState.scrollToItem(anchorIndex)
-        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
-        listState.scrollBy(-viewport / 2f)
     }
 
     LaunchedEffect(scrollToTopTrigger) {
@@ -203,8 +198,6 @@ fun MatchTab(
             load(isRefresh = true)
             if (anchorIndex >= 0) {
                 listState.scrollToItem(anchorIndex)
-                val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
-                listState.scrollBy(-viewport / 2f)
             }
         }
     }

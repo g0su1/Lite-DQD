@@ -28,6 +28,10 @@ object LocalStore {
     private val _pureMode = MutableStateFlow(false)
     val pureMode: StateFlow<Boolean> = _pureMode.asStateFlow()
 
+    // 首页焦点赛事横滑条：可关闭（关闭后首页只显示资讯流）
+    private val _showFocusMatches = MutableStateFlow(true)
+    val showFocusMatches: StateFlow<Boolean> = _showFocusMatches.asStateFlow()
+
     private val _fontScale = MutableStateFlow(1.0f)
     val fontScale: StateFlow<Float> = _fontScale.asStateFlow()
 
@@ -67,6 +71,7 @@ object LocalStore {
         }.getOrDefault(ThemeMode.SYSTEM)
         _amoled.value = prefs.getBoolean("amoled", false)
         _pureMode.value = prefs.getBoolean("pure_mode", false)
+        _showFocusMatches.value = prefs.getBoolean("show_focus_matches", true)
         _fontScale.value = prefs.getFloat("font_scale", 1.0f).coerceIn(0.85f, 1.3f)
         _bottomBarAlpha.value = prefs.getFloat("bottom_bar_alpha", 0.82f).coerceIn(0.35f, 1.0f)
         _hiddenLeagues.value = runCatching {
@@ -99,6 +104,11 @@ object LocalStore {
     fun setPureMode(enabled: Boolean) {
         _pureMode.value = enabled
         sp?.edit()?.putBoolean("pure_mode", enabled)?.apply()
+    }
+
+    fun setShowFocusMatches(enabled: Boolean) {
+        _showFocusMatches.value = enabled
+        sp?.edit()?.putBoolean("show_focus_matches", enabled)?.apply()
     }
 
     fun setFontScale(scale: Float) {

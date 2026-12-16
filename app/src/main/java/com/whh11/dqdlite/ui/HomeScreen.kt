@@ -154,6 +154,7 @@ fun NewsHomeTab(
     onOpenSettings: () -> Unit
 ) {
     val pureMode by LocalStore.pureMode.collectAsState()
+    val showFocusMatches by LocalStore.showFocusMatches.collectAsState()
     val primaryId by LocalStore.primaryTeamId.collectAsState()
     val followedTeams by LocalStore.followedTeams.collectAsState()
     val hiddenLeagues by LocalStore.hiddenLeagues.collectAsState()
@@ -471,7 +472,7 @@ fun NewsHomeTab(
                         }
 
                         // 2. 焦点赛事：最近完赛赛果（与比赛页口径一致），横滑末尾可进比赛页
-                        if (safeTabIndex == 0 && focusMatches.isNotEmpty()) {
+                        if (safeTabIndex == 0 && showFocusMatches && focusMatches.isNotEmpty()) {
                             item(key = "score_strip") {
                                 FocusMatchStrip(focusMatches, nowMillis, onOpenMatch, onOpenMatchTab)
                             }

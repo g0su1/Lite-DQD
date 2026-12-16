@@ -55,6 +55,7 @@ fun ProfileSettingsScreen(
     val themeMode by LocalStore.themeMode.collectAsState()
     val amoled by LocalStore.amoled.collectAsState()
     val pureMode by LocalStore.pureMode.collectAsState()
+    val showFocusMatches by LocalStore.showFocusMatches.collectAsState()
     val fontScale by LocalStore.fontScale.collectAsState()
     val barAlpha by LocalStore.bottomBarAlpha.collectAsState()
     val favorites by LocalStore.favorites.collectAsState()
@@ -196,6 +197,35 @@ fun ProfileSettingsScreen(
                             Switch(
                                 checked = pureMode,
                                 onCheckedChange = { LocalStore.setPureMode(it) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = DqdColors.Primary)
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DqdColors.Card)
+                            .padding(14.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("首页焦点赛事", color = DqdColors.TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "关闭后首页不再显示中间的焦点赛果横滑条",
+                                    color = DqdColors.TextTertiary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            Switch(
+                                checked = showFocusMatches,
+                                onCheckedChange = { LocalStore.setShowFocusMatches(it) },
                                 colors = SwitchDefaults.colors(checkedTrackColor = DqdColors.Primary)
                             )
                         }
