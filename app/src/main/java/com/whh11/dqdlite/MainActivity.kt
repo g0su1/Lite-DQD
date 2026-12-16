@@ -151,6 +151,7 @@ private fun DqdAppRoot() {
                                 }
                             },
                             onOpenMatch = { mid -> navController.navigate("match/$mid") },
+                            onOpenMatchTab = { currentTab = 1 },
                             onOpenSearch = { navController.navigate("search?q=") },
                             onOpenSettings = { navController.navigate("settings") }
                         )

@@ -1,6 +1,7 @@
 package com.whh11.dqdlite.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +31,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.SportsSoccer
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -65,6 +70,8 @@ import com.whh11.dqdlite.data.LeagueTier
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
 import com.whh11.dqdlite.data.SportCategory
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -85,6 +92,9 @@ fun MatchTab(
     val currentCat = categories[safeCatIndex]
 
     var matches by remember { mutableStateOf<List<Match>>(emptyList()) }
+    // 每场比赛的关键事件概要（进球/点球/黄牌/红牌），按 matchId 索引
+    var briefEvents by remember { mutableStateOf<Map<String, List<com.whh11.dqdlite.data.MatchBriefEvent>>>(emptyMap()) }
+    var loadedBriefIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(true) }
     var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -130,15 +140,56 @@ fun MatchTab(
     suspend fun load(isRefresh: Boolean = false) {
         if (isRefresh) refreshing = true else loading = true
         error = null
-        runCatching { DqdApi.matches(currentCat) }
-            .onSuccess { matches = it }
-            .onFailure { error = it.message ?: "赛程加载失败" }
+        val base = runCatching { DqdApi.matches(currentCat) }.getOrDefault(emptyList())
+        // 官方焦点流（data/tab/new）只收录豪门场次，关注球队的杯赛/低级别场次（如
+        // 比利亚雷亚尔的国王杯）会被漏掉。补拉关注球队的全赛季赛程，按时间窗口
+        // 取「最近完赛 + 未来一周」并入，保证关注队的每一场都能在比赛页看到。
+        val extra = if (currentCat == SportCategory.SOCCER || currentCat == SportCategory.ALL) {
+            val teamIds = followed.map { it.teamId }.filter { it.isNotBlank() }.distinct().take(20)
+            // 并发拉取关注球队赛程，避免串行 6 次请求拖慢首屏
+            kotlinx.coroutines.coroutineScope {
+                teamIds.map { id ->
+                    async(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching { DqdApi.teamSchedule(id) }.getOrDefault(emptyList<Match>())
+                    }
+                }.awaitAll().flatten()
+            }
+        } else emptyList()
+        val now = System.currentTimeMillis()
+        val windowStart = now - 14L * 86_400_000L
+        val windowEnd = now + 8L * 86_400_000L
+        val extraInWindow = extra.filter { m ->
+            val ts = runCatching {
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).parse(m.startPlay)?.time
+            }.getOrNull()
+            ts != null && ts in windowStart..windowEnd
+        }
+        val merged = (base + extraInWindow).distinctBy { it.id }
+        if (merged.isNotEmpty()) {
+            matches = merged
+        } else {
+            error = "赛程加载失败"
+        }
         loading = false
         refreshing = false
     }
 
+    // 异步增量拉取比赛概要（进球/红黄牌），不阻塞首屏；只拉已完赛/进行中的比赛
+    LaunchedEffect(matches) {
+        val candidates = matches.filter { it.isPlayed || it.isLive }.map { it.id }.distinct().take(30)
+        val todo = candidates - loadedBriefIds
+        if (todo.isEmpty()) return@LaunchedEffect
+        for (chunk in todo.chunked(6)) {
+            val part = runCatching { DqdApi.matchesBriefEvents(chunk) }.getOrDefault(emptyMap())
+            briefEvents = briefEvents + part
+            loadedBriefIds = loadedBriefIds + chunk.toSet()
+        }
+    }
+
     LaunchedEffect(pureMode) { selectedCatIndex = 0 }
-    LaunchedEffect(safeCatIndex, pureMode) { load() }
+    // 关注球队变化时也重拉：新关注的球队赛程要及时并入赛事页
+    val followedKey = followed.map { it.teamId }.distinct().joinToString(",")
+    LaunchedEffect(safeCatIndex, pureMode, followedKey) { load() }
 
     // 首次进入/切换分类后，把「最新完赛」定位到屏幕中部：往上刷是之前的比赛，往下刷是即将进行的比赛
     LaunchedEffect(anchorIndex, rows.size, safeCatIndex) {
@@ -257,6 +308,7 @@ fun MatchTab(
                                         match = row.match,
                                         starA = starLevel(row.match.teamAId, row.match.teamA, primaryKeySet),
                                         starB = starLevel(row.match.teamBId, row.match.teamB, primaryKeySet),
+                                        brief = briefEvents[row.match.id].orEmpty(),
                                         onClick = { onOpenMatch(row.match.id) }
                                     )
                                     HorizontalDivider(
@@ -293,11 +345,13 @@ fun MatchTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DqdMatchRow(
     match: Match,
     starA: TeamStar = TeamStar.NONE,
     starB: TeamStar = TeamStar.NONE,
+    brief: List<com.whh11.dqdlite.data.MatchBriefEvent> = emptyList(),
     onClick: () -> Unit
 ) {
     val compColor = remember(match.competitionColor) {
@@ -407,6 +461,88 @@ fun DqdMatchRow(
                 }
             }
         }
+        // 进球/红黄牌概要：左右分列贴各自球队，中间留白对齐比分列。
+        // 每个事件是紧凑 chip 而非全宽行，多个事件在同一 FlowRow 内流式排布，
+        // 一场比赛最多多占一两行，不再因事件数量线性撑高。
+        if (brief.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Row(Modifier.fillMaxWidth()) {
+                FlowRow(
+                    Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    brief.filter { it.isTeamA && it.kind in setOf("G", "PG", "PM", "RC", "OG") }
+                        .forEach { BriefEventChip(it) }
+                }
+                Spacer(Modifier.width(86.dp))
+                FlowRow(
+                    Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.Start),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    brief.filter { !it.isTeamA && it.kind in setOf("G", "PG", "PM", "RC", "OG") }
+                        .forEach { BriefEventChip(it) }
+                }
+            }
+        }
+    }
+}
+
+/** 概要事件 chip：分钟 + 球员 + 事件图标，宽度按内容自适应，不再占满整行 */
+@Composable
+private fun BriefEventChip(e: com.whh11.dqdlite.data.MatchBriefEvent) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("${e.minute}'", color = DqdColors.TextTertiary, fontSize = 9.5.sp)
+        Spacer(Modifier.width(2.dp))
+        Text(
+            e.playerName,
+            color = DqdColors.TextSecondary,
+            fontSize = 9.5.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 72.dp)
+        )
+        Spacer(Modifier.width(2.dp))
+        BriefEventMark(e.kind)
+    }
+}
+
+/** 概要事件图标：进球 ⚽ / 点球进 绿足球 / 点球失 绿足球叠红叉 / 红牌 红牌卡 / 乌龙 文字 */
+@Composable
+private fun BriefEventMark(kind: String) {
+    when (kind) {
+        "G" -> Text("⚽", fontSize = 10.sp)
+        "PG", "PM" -> {
+            // 绿色足球；罚失时在右下角叠一个红色叉
+            Box(Modifier.size(13.dp)) {
+                Icon(
+                    Icons.Rounded.SportsSoccer,
+                    contentDescription = if (kind == "PG") "点球命中" else "点球罚失",
+                    tint = DqdColors.BrandGreen,
+                    modifier = Modifier.size(13.dp)
+                )
+                if (kind == "PM") {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = null,
+                        tint = DqdColors.Red,
+                        modifier = Modifier
+                            .size(8.dp)
+                            .align(Alignment.BottomEnd)
+                            .background(DqdColors.Card, CircleShape)
+                    )
+                }
+            }
+        }
+        "RC" -> Box(
+            Modifier
+                .size(width = 9.dp, height = 13.dp)
+                .clip(RoundedCornerShape(1.5.dp))
+                .background(DqdColors.Red)
+        )
+        "OG" -> Text("乌龙", color = DqdColors.TextSecondary, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        else -> {}
     }
 }
 

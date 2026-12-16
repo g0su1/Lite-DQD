@@ -191,6 +191,14 @@ data class MatchEvent(
     val typeText: String
 )
 
+/** 比赛列表概要事件：时间 + 球员 + 类型（进球/点球/黄牌/红牌等） */
+data class MatchBriefEvent(
+    val minute: String,
+    val playerName: String,
+    val kind: String,   // G / PG / YC / RC / AS / OG
+    val isTeamA: Boolean
+)
+
 data class MatchStat(
     val label: String,
     val valueA: String,

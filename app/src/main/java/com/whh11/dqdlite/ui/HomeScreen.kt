@@ -74,6 +74,8 @@ import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -147,12 +149,14 @@ fun NewsHomeTab(
     scrollToTopTrigger: Int,
     onOpenArticle: (News) -> Unit,
     onOpenMatch: (String) -> Unit,
+    onOpenMatchTab: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val pureMode by LocalStore.pureMode.collectAsState()
     val primaryId by LocalStore.primaryTeamId.collectAsState()
     val followedTeams by LocalStore.followedTeams.collectAsState()
+    val hiddenLeagues by LocalStore.hiddenLeagues.collectAsState()
     val primaryTeam by remember(primaryId, followedTeams) {
         derivedStateOf { followedTeams.firstOrNull { it.teamId == primaryId } }
     }
@@ -212,12 +216,29 @@ fun NewsHomeTab(
             // 预告口径只含足球，直接取 SOCCER，省掉篮球那次分页请求
             runCatching { DqdApi.matches(SportCategory.SOCCER) }
                 .onSuccess { list ->
-                    // 首页预告只放「五大联赛 / 欧战 / 国家队」里未开赛或进行中的比赛，
-                    // 严格按开球时间正序——进行中的比赛开球早，自然排在最前。
-                    focusMatches = list
-                        .filter { LeagueTier.isFocus(it.competition) && (it.isLive || !it.isPlayed) }
-                        .sortedWith(compareBy({ MatchTime.startMillis(it) ?: Long.MAX_VALUE }, { it.id }))
-                        .take(12)
+                    // 与「比赛」页同口径：补拉关注球队的全赛季赛程，避免焦点流漏掉
+                    // 关注队的杯赛/低级别场次（如比利亚雷亚尔的国王杯）。
+                    val teamIds = followedTeams.map { it.teamId }.filter { it.isNotBlank() }.distinct().take(20)
+                    val extra = kotlinx.coroutines.coroutineScope {
+                        teamIds.map { id ->
+                            async(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching { DqdApi.teamSchedule(id) }.getOrDefault(emptyList<Match>())
+                            }
+                        }.awaitAll().flatten()
+                    }
+                    val now = System.currentTimeMillis()
+                    val all = (list + extra).distinctBy { it.id }.filter { m ->
+                        val ts = MatchTime.startMillis(m)
+                        ts != null && ts in (now - 14L * 86_400_000L)..(now + 8L * 86_400_000L)
+                    }
+                    // 与「比赛」页口径一致：展示最近已完赛的比赛（不限五大联赛，含杯赛），
+                    // 尊重赛事页的联赛勾选。按开球时间倒序取最近 5 场，横滑末尾可进比赛页看更多。
+                    focusMatches = all
+                        .filter { m ->
+                            (m.competition.isBlank() || m.competition !in hiddenLeagues) && m.isPlayed
+                        }
+                        .sortedByDescending { MatchTime.startMillis(it) ?: 0L }
+                        .take(5)
                 }
         }
         loading = false
@@ -251,6 +272,15 @@ fun NewsHomeTab(
         // 切换模式可能移除当前栏目，归零索引并清空焦点赛事以避免残留非足球数据
         if (tabIndex >= tabs.size) tabIndex = 0
         focusMatches = emptyList()
+    }
+
+    // 赛事页联赛勾选变化后，首页预告即时按新口径过滤已加载的比赛（无需重新联网）
+    LaunchedEffect(hiddenLeagues) {
+        if (focusMatches.isNotEmpty()) {
+            focusMatches = focusMatches.filter { m ->
+                m.competition.isBlank() || m.competition !in hiddenLeagues
+            }
+        }
     }
 
     LaunchedEffect(currentStateKey) {
@@ -440,10 +470,10 @@ fun NewsHomeTab(
                             }
                         }
 
-                        // 2. 焦点赛事预告（五大联赛 / 欧战 / 国家队，按开球时间正序）
+                        // 2. 焦点赛事：最近完赛赛果（与比赛页口径一致），横滑末尾可进比赛页
                         if (safeTabIndex == 0 && focusMatches.isNotEmpty()) {
                             item(key = "score_strip") {
-                                FocusMatchStrip(focusMatches, nowMillis, onOpenMatch)
+                                FocusMatchStrip(focusMatches, nowMillis, onOpenMatch, onOpenMatchTab)
                             }
                         }
 
@@ -569,7 +599,8 @@ private fun HeroBannerCarousel(
 private fun FocusMatchStrip(
     matches: List<Match>,
     now: Long,
-    onOpenMatch: (String) -> Unit
+    onOpenMatch: (String) -> Unit,
+    onOpenMore: () -> Unit
 ) {
     Column(
         Modifier
@@ -592,7 +623,7 @@ private fun FocusMatchStrip(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                "五大联赛 · 欧战 · 国家队",
+                "最近完赛 · 左右滑动查看更多",
                 color = DqdColors.TextTertiary,
                 fontSize = 9.5.sp,
                 maxLines = 1
@@ -612,6 +643,24 @@ private fun FocusMatchStrip(
             items(matches, key = { it.id }) { m ->
                 FocusMatchCard(m, now, onOpenMatch)
             }
+            // 末尾「更多」卡片：左滑到底点击进比赛页查看全部赛程/赛果
+            item(key = "focus_more") {
+                Column(
+                    Modifier
+                        .width(96.dp)
+                        .height(88.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(DqdColors.SurfaceHigh)
+                        .clickable(onClick = onOpenMore)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("›", color = DqdColors.Primary, fontSize = 34.sp, lineHeight = 34.sp)
+                    Spacer(Modifier.height(2.dp))
+                    Text("更多", color = DqdColors.TextSecondary, fontSize = 11.sp)
+                }
+            }
         }
     }
 }
@@ -630,10 +679,15 @@ private fun FocusMatchCard(
     val live = m.isLive
     val statusText = when {
         live -> m.period.ifBlank { "进行中" }
+        m.isPlayed -> "完场"
         start != null -> MatchTime.countdownLabel(start, now)
         else -> m.timeLabel
     }
-    val statusColor = if (live) DqdColors.Red else DqdColors.Primary
+    val statusColor = when {
+        live -> DqdColors.Red
+        m.isPlayed -> DqdColors.TextTertiary
+        else -> DqdColors.Primary
+    }
     val kickoffText = if (start != null) {
         "${MatchTime.dayLabel(start, now)} ${MatchTime.clockLabel(start)}"
     } else {

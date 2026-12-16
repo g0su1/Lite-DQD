@@ -1405,6 +1405,55 @@ object DqdApi {
         result
     }
 
+    /**
+     * 比赛列表概要：批量拉取每场比赛的关键事件（进球/点球/黄牌/红牌/助攻/乌龙）。
+     * 数据源用 lineup 接口（每个球员 events 带明确 type），比 situation 的图片图标可靠。
+     * 按 6 场一批并发，避免瞬间打满连接。
+     */
+    suspend fun matchesBriefEvents(matchIds: List<String>): Map<String, List<MatchBriefEvent>> = coroutineScope {
+        if (matchIds.isEmpty()) return@coroutineScope emptyMap()
+        val result = HashMap<String, List<MatchBriefEvent>>()
+        for (chunk in matchIds.distinct().take(60).chunked(6)) {
+            chunk.map { mid ->
+                async(Dispatchers.IO) {
+                    val body = runCatching { get("https://api.dongqiudi.com/mobile/match/lineup/$mid") }.getOrNull()
+                        ?: return@async mid to emptyList<MatchBriefEvent>()
+                    mid to parseMatchBriefEvents(body)
+                }
+            }.forEach { result += it.await() }
+        }
+        result
+    }
+
+    internal fun parseMatchBriefEvents(json: String): List<MatchBriefEvent> {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
+        val info = root.optJSONObject("info") ?: return emptyList()
+        val keep = setOf("G", "PG", "PM", "RC", "AS", "OG")
+        val out = ArrayList<MatchBriefEvent>()
+        fun scan(section: String) {
+            val arr = info.optJSONArray(section) ?: return
+            for (i in 0 until arr.length()) {
+                val row = arr.optJSONObject(i) ?: continue
+                for (side in arrayOf("team_A", "team_B")) {
+                    val p = row.optJSONObject(side) ?: continue
+                    val person = p.optString("person").trim()
+                    val events = p.optJSONArray("events") ?: continue
+                    for (j in 0 until events.length()) {
+                        val e = events.optJSONObject(j) ?: continue
+                        val kind = e.optString("type").uppercase(Locale.ROOT)
+                        if (kind !in keep) continue
+                        val minute = e.optString("minute").trim()
+                        out.add(MatchBriefEvent(minute, person, kind, side == "team_A"))
+                    }
+                }
+            }
+        }
+        scan("lineup")
+        scan("sub")
+        // 时间正序：普通事件在前，120' 点球大战在后
+        return out.sortedWith(compareBy({ it.minute.toIntOrNull() ?: 999 }, { it.kind }))
+    }
+
     internal fun parsePlayerMatchEvents(json: String, personId: String): List<PlayerMatchEvent> {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
         val info = root.optJSONObject("info") ?: return emptyList()
