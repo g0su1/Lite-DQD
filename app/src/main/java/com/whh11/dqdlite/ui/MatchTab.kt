@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -461,27 +460,27 @@ fun DqdMatchRow(
                 }
             }
         }
-        // 进球/红黄牌概要：左右分列贴各自球队，中间留白对齐比分列。
-        // 每个事件是紧凑 chip 而非全宽行，多个事件在同一 FlowRow 内流式排布，
-        // 一场比赛最多多占一两行，不再因事件数量线性撑高。
+        // 事件概要：左右分列贴各自球队，中间留白对齐比分列。
+        // 每个事件独占一行（不再合并同球员），行间距压紧到 0dp，图标保持现状。
         if (brief.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
+            val kinds = setOf("G", "PG", "PM", "RC", "OG")
+            Spacer(Modifier.height(2.dp))
             Row(Modifier.fillMaxWidth()) {
-                FlowRow(
+                Column(
                     Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    brief.filter { it.isTeamA && it.kind in setOf("G", "PG", "PM", "RC", "OG") }
+                    brief.filter { it.isTeamA && it.kind in kinds }
                         .forEach { BriefEventChip(it) }
                 }
                 Spacer(Modifier.width(86.dp))
-                FlowRow(
+                Column(
                     Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.Start),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    horizontalAlignment = Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
-                    brief.filter { !it.isTeamA && it.kind in setOf("G", "PG", "PM", "RC", "OG") }
+                    brief.filter { !it.isTeamA && it.kind in kinds }
                         .forEach { BriefEventChip(it) }
                 }
             }
@@ -541,7 +540,12 @@ private fun BriefEventMark(kind: String) {
                 .clip(RoundedCornerShape(1.5.dp))
                 .background(DqdColors.Red)
         )
-        "OG" -> Text("乌龙", color = DqdColors.TextSecondary, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        "OG" -> Icon(
+            Icons.Rounded.SportsSoccer,
+            contentDescription = "乌龙球",
+            tint = DqdColors.Red,
+            modifier = Modifier.size(13.dp)
+        )
         else -> {}
     }
 }

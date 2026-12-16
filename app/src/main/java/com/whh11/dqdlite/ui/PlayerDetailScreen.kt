@@ -37,6 +37,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -85,7 +86,11 @@ fun PlayerDetailScreen(
     var newsKeywords by remember { mutableStateOf<List<String>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
-    var subTab by remember { mutableIntStateOf(0) } // 0=资料特点, 1=新闻, 2=赛程, 3=履历转会
+    // 用 rememberSaveable：从比赛详情返回后仍停留在进入前的子标签
+    var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=资料特点, 1=新闻, 2=赛程, 3=履历转会
+    // 赛程列表滚动位置：返回后恢复到原比赛处，而不是被锚点居中逻辑重置
+    var scheduleScrollIndex by rememberSaveable { mutableIntStateOf(-1) }
+    var scheduleScrollOffset by rememberSaveable { mutableIntStateOf(0) }
 
     suspend fun load() {
         loading = true
@@ -267,7 +272,13 @@ fun PlayerDetailScreen(
                             newsMoreLoading, newsCursor.hasMore
                         ) { scope.launch { loadMoreNews() } }
                         2 -> PlayerScheduleTab(
-                            teamSchedule, matchEvents, matchRatings, eventsLoading, pd.teamName, onOpenMatch
+                            teamSchedule, matchEvents, matchRatings, eventsLoading, pd.teamName, onOpenMatch,
+                            savedScrollIndex = scheduleScrollIndex,
+                            savedScrollOffset = scheduleScrollOffset,
+                            onScroll = { idx, off ->
+                                scheduleScrollIndex = idx
+                                scheduleScrollOffset = off
+                            }
                         )
                         else -> PlayerCareerTab(pd, onOpenTeam)
                     }
@@ -413,7 +424,10 @@ private fun PlayerScheduleTab(
     matchRatings: Map<String, PlayerMatchRating>,
     eventsLoading: Boolean,
     teamName: String,
-    onOpenMatch: (String) -> Unit
+    onOpenMatch: (String) -> Unit,
+    savedScrollIndex: Int = -1,
+    savedScrollOffset: Int = 0,
+    onScroll: (Int, Int) -> Unit = { _, _ -> }
 ) {
     if (schedule.isEmpty()) {
         EmptyBox(if (teamName.isBlank()) "暂无所属球队赛程" else "暂无 $teamName 的本赛季赛程")
@@ -422,12 +436,25 @@ private fun PlayerScheduleTab(
     // 与比赛页/球队页一致：由早到晚正序，最近完赛一场默认落在屏幕中部
     val ordered = remember(schedule) { MatchTime.orderAscending(schedule) }
     val anchorIndex = remember(ordered) { MatchTime.anchorIndexOf(ordered) }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = savedScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = savedScrollOffset.coerceAtLeast(0)
+    )
     LaunchedEffect(anchorIndex, ordered.size) {
         if (ordered.isEmpty()) return@LaunchedEffect
+        // 从比赛详情返回：已有有效滚动位置就恢复，不再强制锚点居中
+        if (savedScrollIndex in 0 until ordered.size) {
+            listState.scrollToItem(savedScrollIndex, savedScrollOffset)
+            return@LaunchedEffect
+        }
         listState.scrollToItem(anchorIndex)
         val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
         listState.scrollBy(-viewport / 2f)
+    }
+    // 滚动时保存位置，返回后据此恢复
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, off) -> onScroll(idx, off) }
     }
     LazyColumn(
         Modifier
