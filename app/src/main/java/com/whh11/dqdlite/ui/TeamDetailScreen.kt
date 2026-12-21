@@ -74,7 +74,8 @@ fun TeamDetailScreen(
     onBack: () -> Unit,
     onOpenMatch: (String) -> Unit,
     onOpenArticle: (News) -> Unit,
-    onOpenPlayer: (personId: String, playerName: String) -> Unit
+    onOpenPlayer: (personId: String, playerName: String) -> Unit,
+    onOpenStaff: (personId: String, staffName: String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<TeamDetail?>(null) }
@@ -89,6 +90,8 @@ fun TeamDetailScreen(
     var subTab by rememberSaveable { mutableIntStateOf(0) } // 0=赛程, 1=新闻, 2=大名单, 3=资料荣誉
     // 从大名单点进球员详情后返回：记住该球员 ID，回到大名单时自动滚动定位到他
     var focusPlayerId by rememberSaveable { mutableStateOf<String?>(null) }
+    // 大名单成员的当前伤病（personId -> 伤病文本），增量并发拉取，不阻塞首屏
+    var memberInjuries by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
 
     val followed by LocalStore.followedTeams.collectAsState()
     val isFollowed = remember(followed, teamId, fallbackName) {
@@ -122,6 +125,14 @@ fun TeamDetailScreen(
     }
 
     LaunchedEffect(teamId) { load() }
+
+    // 大名单就绪后增量拉取当前伤病（只拉球员，跳过教练/工作人员）
+    LaunchedEffect(detail) {
+        val ids = detail?.members?.filter { !it.isStaff }?.map { it.personId }.orEmpty()
+        if (ids.isEmpty()) return@LaunchedEffect
+        val part = runCatching { DqdApi.teamMemberInjuries(ids) }.getOrDefault(emptyMap())
+        memberInjuries = part.filterValues { it.isNotBlank() }
+    }
 
     // 加载更多关联新闻：用上一次的游标继续往后翻，把新条目并入列表（按 id/标题去重）
     suspend fun loadMoreNews() {
@@ -215,7 +226,7 @@ fun TeamDetailScreen(
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(22.dp)
         ) {
-            listOf("赛程", "新闻", "大名单", "资料").forEachIndexed { idx, label ->
+            listOf("赛程", "新闻", "大名单", "资料", "圈子").forEachIndexed { idx, label ->
                 val active = subTab == idx
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -245,14 +256,13 @@ fun TeamDetailScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                // 左右滑动切换「赛程 / 新闻 / 大名单 / 资料」，
-                // 四个子页都只有纵向列表，不存在被内层横向滚动抢走拖动的情况
+                // 左右滑动切换「赛程 / 新闻 / 大名单 / 资料 / 圈子」
                 .then(
                     swipeToSwitchTab(
                         canPrev = subTab > 0,
-                        canNext = subTab < 3,
+                        canNext = subTab < 4,
                         onPrev = { subTab = (subTab - 1).coerceAtLeast(0) },
-                        onNext = { subTab = (subTab + 1).coerceAtMost(3) }
+                        onNext = { subTab = (subTab + 1).coerceAtMost(4) }
                     )
                 )
         ) {
@@ -270,13 +280,21 @@ fun TeamDetailScreen(
                         2 -> TeamMembersTab(
                             td.members,
                             focusPlayerId,
+                            memberInjuries,
                             onOpenPlayer = { pid, pname ->
                                 focusPlayerId = pid
                                 onOpenPlayer(pid, pname)
                             },
+                            onOpenStaff = onOpenStaff,
                             onFocusConsumed = { focusPlayerId = null }
                         )
-                        else -> TeamFactsTab(td)
+                        3 -> TeamFactsTab(td)
+                        else -> CircleFeedTab(
+                            entityId = teamId,
+                            type = "team",
+                            title = td.name.ifBlank { fallbackName },
+                            onOpenArticle = onOpenArticle
+                        )
                     }
                 }
             }
@@ -415,7 +433,9 @@ fun NewsLoadMoreRow(loading: Boolean, hasMore: Boolean, onClick: () -> Unit) {
 private fun TeamMembersTab(
     members: List<com.whh11.dqdlite.data.TeamMemberItem>,
     focusPlayerId: String?,
+    injuries: Map<String, String>,
     onOpenPlayer: (String, String) -> Unit,
+    onOpenStaff: (String, String) -> Unit,
     onFocusConsumed: () -> Unit
 ) {
     if (members.isEmpty()) {
@@ -470,8 +490,11 @@ private fun TeamMembersTab(
                     Modifier
                         .fillMaxWidth()
                         .background(DqdColors.Card)
-                        // 教练/工作人员没有球员主页，点了只会得到空白页，直接禁用跳转
-                        .clickable(enabled = !p.isStaff) { onOpenPlayer(p.personId, p.name) }
+                        // 教练/工作人员走独立的教练详情页，球员走球员主页
+                        .clickable {
+                            if (p.isStaff) onOpenStaff(p.personId, p.name)
+                            else onOpenPlayer(p.personId, p.name)
+                        }
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -506,7 +529,23 @@ private fun TeamMembersTab(
                             p.goals.takeIf { it.isNotBlank() && it != "0" }?.let { "进球 $it" }
                         ).joinToString(" · ")
                         if (sub.isNotBlank()) {
-                            Text(sub, color = DqdColors.TextTertiary, fontSize = 11.5.sp)
+                            Text(
+                                sub,
+                                color = DqdColors.TextTertiary,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        // 当前伤病单独一行，避免与出场/进球挤在一起被截断
+                        injuries[p.personId]?.takeIf { it.isNotBlank() }?.let { injury ->
+                            Text(
+                                "⚠ $injury",
+                                color = DqdColors.TextTertiary,
+                                fontSize = 11.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

@@ -13,6 +13,7 @@ import org.jsoup.Jsoup
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -1112,8 +1113,21 @@ object DqdApi {
         val scheduleDeferred = async(Dispatchers.IO) {
             runCatching { get("https://sport-data.dongqiudi.com/soccer/biz/dqd/team/schedule/$teamId?app=dqd&version=0") }.getOrNull()
         }
+        // 官方 team/member 分组返回极不稳定：同一支球队不同请求可能只给 coach 组或只给 manager 组。
+        // 并发请求 2 次并合并分组，尽量同时拿到教练组（含助理教练）与工作人员。
+        val memberUrl = "https://sport-data.dongqiudi.com/soccer/biz/dqd/team/member/$teamId"
         val memberDeferred = async(Dispatchers.IO) {
-            runCatching { get("https://sport-data.dongqiudi.com/soccer/biz/dqd/team/member/$teamId") }.getOrNull()
+            val a = runCatching { get(memberUrl) }.getOrNull()
+            val b = runCatching { get(memberUrl) }.getOrNull()
+            val fresh = mergeMemberJson(a, b)
+            // 与本地缓存合并：某次拿到 coach 组后持久化，后续接口只给 manager 组时补全
+            val cached = LocalStore.getCachedTeamMembers(teamId)
+            val merged = mergeMemberJson(fresh, cached)
+            // 缓存含 coach 组的结果，供后续补全
+            if (!merged.isNullOrBlank() && hasCoachGroup(merged)) {
+                LocalStore.cacheTeamMembers(teamId, merged)
+            }
+            merged
         }
         val detailJson = detailDeferred.await()
         val td = parseTeamDetail(teamId, detailJson, scheduleDeferred.await(), memberDeferred.await())
@@ -1126,6 +1140,61 @@ object DqdApi {
             }
         }
         td
+    }
+
+    /** 大名单 JSON 是否含教练组（coach 组或标题含「教练」） */
+    internal fun hasCoachGroup(json: String?): Boolean {
+        if (json.isNullOrBlank()) return false
+        val groups = runCatching { JSONObject(json).optJSONObject("data")?.optJSONArray("list") }.getOrNull() ?: return false
+        for (i in 0 until groups.length()) {
+            val g = groups.optJSONObject(i) ?: continue
+            if (g.optString("type").trim() == "coach" || g.optString("title").trim().contains("教练")) return true
+        }
+        return false
+    }
+
+    /**
+     * 合并两次 team/member 请求：官方接口不稳定，同一球队不同请求可能只返回 coach 组或 manager 组。
+     * 按分组 type 合并，组内按 person_id 去重，保证教练组与工作人员都齐全。
+     */
+    internal fun mergeMemberJson(a: String?, b: String?): String? {
+        val mergedGroups = LinkedHashMap<String, org.json.JSONObject>()
+        val seenPersons = HashMap<String, HashSet<String>>()
+        for (json in listOf(a, b)) {
+            if (json.isNullOrBlank()) continue
+            val root = runCatching { JSONObject(json) }.getOrNull() ?: continue
+            val groups = root.optJSONObject("data")?.optJSONArray("list") ?: continue
+            for (gi in 0 until groups.length()) {
+                val grp = groups.optJSONObject(gi) ?: continue
+                val type = grp.optString("type").trim()
+                val arr = grp.optJSONArray("data") ?: continue
+                val key = type.ifBlank { grp.optString("title").trim() }
+                if (key.isBlank()) continue
+                val out = mergedGroups.getOrPut(key) {
+                    org.json.JSONObject().apply {
+                        put("type", type)
+                        put("title", grp.optString("title"))
+                        put("data", org.json.JSONArray())
+                    }
+                }
+                val outArr = out.optJSONArray("data") ?: continue
+                val seen = seenPersons.getOrPut(key) { HashSet() }
+                for (pi in 0 until arr.length()) {
+                    val p = arr.optJSONObject(pi) ?: continue
+                    val pid = p.optString("person_id").trim()
+                    if (pid.isNotBlank() && !seen.add(pid)) continue
+                    outArr.put(p)
+                }
+            }
+        }
+        if (mergedGroups.isEmpty()) return a ?: b
+        val result = org.json.JSONObject()
+        val data = org.json.JSONObject()
+        val list = org.json.JSONArray()
+        mergedGroups.values.forEach { list.put(it) }
+        data.put("list", list)
+        result.put("data", data)
+        return result.toString()
     }
 
     /**
@@ -1351,15 +1420,42 @@ object DqdApi {
                 val inj = iArr.optJSONObject(i) ?: continue
                 val reason = inj.optString("injury").trim()
                 if (reason.isBlank()) continue
-                injuries.add(
-                    PlayerInjuryItem(
-                        injury = reason,
-                        dateFrom = inj.optString("date_from"),
-                        dateUntil = inj.optString("date_until"),
-                        days = inj.optString("days")
-                    )
-                )
+                injuries.add(parseInjuryItem(inj, isCurrent = false))
             }
+        }
+        // 官方 app 的「当前伤病」来自独立的 current 数组（history 里没有这条）
+        val currentInjuries = ArrayList<PlayerInjuryItem>()
+        val curInjArr = root.optJSONObject("injury_records")?.optJSONArray("current")
+        if (curInjArr != null) {
+            for (i in 0 until curInjArr.length()) {
+                val inj = curInjArr.optJSONObject(i) ?: continue
+                val reason = inj.optString("injury").trim()
+                if (reason.isBlank()) continue
+                currentInjuries.add(parseInjuryItem(inj, isCurrent = true))
+            }
+        }
+
+        // 身价历史：官方 history_market_values 按年份分组，展平后按日期排序
+        val marketValues = ArrayList<MarketValuePoint>()
+        val mvObj = root.optJSONObject("history_market_values")
+        if (mvObj != null) {
+            val years = mvObj.keys()
+            while (years.hasNext()) {
+                val arr = mvObj.optJSONArray(years.next()) ?: continue
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    val v = r.optLong("market_value", 0L)
+                    if (v <= 0L) continue
+                    marketValues.add(
+                        MarketValuePoint(
+                            date = r.optString("record_date").trim(),
+                            value = v,
+                            valueText = r.optString("market_value_text").trim()
+                        )
+                    )
+                }
+            }
+            marketValues.sortBy { it.date }
         }
 
         val currentClub = careers.firstOrNull()
@@ -1376,7 +1472,35 @@ object DqdApi {
             honors = honors,
             careers = careers,
             transfers = transfers,
-            injuries = injuries
+            injuries = injuries,
+            currentInjuries = currentInjuries,
+            marketValues = marketValues
+        )
+    }
+
+    /** 伤病条目解析：current 与 history 共用，补充错过比赛数与涉及球队 */
+    internal fun parseInjuryItem(inj: org.json.JSONObject, isCurrent: Boolean): PlayerInjuryItem {
+        val missed = inj.optInt("games_missed", 0)
+        val teamNames = StringBuilder()
+        val teams = inj.optJSONArray("teams")
+        if (teams != null) {
+            for (i in 0 until teams.length()) {
+                val t = teams.optJSONObject(i) ?: continue
+                val n = t.optString("name").trim()
+                if (n.isNotBlank()) {
+                    if (teamNames.isNotEmpty()) teamNames.append("/")
+                    teamNames.append(n)
+                }
+            }
+        }
+        return PlayerInjuryItem(
+            injury = inj.optString("injury").trim(),
+            dateFrom = inj.optString("date_from"),
+            dateUntil = inj.optString("date_until"),
+            days = inj.optString("days"),
+            isCurrent = isCurrent || inj.optBoolean("is_current", false),
+            gamesMissed = if (missed > 0) missed.toString() else "",
+            teams = teamNames.toString()
         )
     }
 
@@ -1423,6 +1547,160 @@ object DqdApi {
             }.forEach { result += it.await() }
         }
         result
+    }
+
+    /**
+     * 大名单成员的当前伤病：person/detail 是唯一带 injury_records 的接口，
+     * 无球队级批量端点，故按 6 人一批并发拉取，避免瞬间打满连接。
+     * 返回 Map<personId, 伤病文本>，只保留最新一条且未过期的伤病（排除「轮休」）。
+     */
+    suspend fun teamMemberInjuries(personIds: List<String>): Map<String, String> = coroutineScope {
+        if (personIds.isEmpty()) return@coroutineScope emptyMap()
+        val result = HashMap<String, String>()
+        for (chunk in personIds.distinct().take(40).chunked(6)) {
+            chunk.map { pid ->
+                async(Dispatchers.IO) {
+                    val body = runCatching {
+                        get("https://sport-data.dongqiudi.com/soccer/biz/dqd/person/detail/$pid")
+                    }.getOrNull() ?: return@async pid to ""
+                    pid to parseCurrentInjury(body)
+                }
+            }.forEach { result += it.await() }
+        }
+        result
+    }
+
+    /**
+     * 当前伤病文本：优先读 injury_records.current（官方 app 的「当前伤病」源，
+     * 带 is_current=true，date_until 可能是「预计2027.01上旬」这类非标准日期，
+     * 不能做字符串比较）；current 为空时再退回 history 按日期判定。
+     */
+    internal fun parseCurrentInjury(json: String): String {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return ""
+        val records = root.optJSONObject("injury_records") ?: return ""
+        fun format(o: org.json.JSONObject): String {
+            val reason = o.optString("injury").trim()
+            if (reason.isBlank() || reason.contains("轮休") || reason.contains("停赛")) return ""
+            val from = o.optString("date_from").trim()
+            val until = o.optString("date_until").trim()
+            return if (from.isNotBlank() && from != until) "$reason $from-$until" else reason
+        }
+        // 1) current 数组：官方明确标注的当前伤病，最可靠
+        val cur = records.optJSONArray("current")
+        if (cur != null) {
+            for (i in 0 until cur.length()) {
+                val o = cur.optJSONObject(i) ?: continue
+                if (!o.optBoolean("is_current", true)) continue
+                val text = format(o)
+                if (text.isNotBlank()) return text
+            }
+        }
+        // 2) 兜底：history 中结束日期为空或晚于今天的记录
+        val arr = records.optJSONArray("history") ?: return ""
+        val today = SimpleDateFormat("yyyy.MM.dd", Locale.CHINA).format(Date())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val until = o.optString("date_until").trim()
+            if (until.isNotBlank() && until < today) continue
+            val text = format(o)
+            if (text.isNotBlank()) return text
+        }
+        return ""
+    }
+
+    /** 教练/工作人员详情：person/detail 同一接口，同时含执教履历与球员时期履历 */
+    suspend fun staffDetail(personId: String): StaffDetail = withContext(Dispatchers.IO) {
+        val body = get("https://sport-data.dongqiudi.com/soccer/biz/dqd/person/detail/$personId")
+        parseStaffDetail(personId, body)
+    }
+
+    internal fun parseStaffDetail(personId: String, json: String): StaffDetail {
+        val root = JSONObject(json)
+        val base = root.optJSONObject("base_info") ?: JSONObject()
+        val name = base.optString("person_name").trim().ifBlank { "未知" }
+        val enName = base.optString("person_en_name").trim()
+        val avatar = normalizeUrl(base.optString("person_logo"))
+        val staffType = base.optString("type").trim().ifBlank { base.optString("position").trim() }
+
+        val facts = ArrayList<TeamFact>()
+        val factArr = root.optJSONArray("base_info_v_1")
+        if (factArr != null) {
+            for (i in 0 until factArr.length()) {
+                val f = factArr.optJSONObject(i) ?: continue
+                val k = f.optString("type").trim()
+                val v = f.optString("value").trim()
+                if (k.isNotBlank() && v.isNotBlank()) facts.add(TeamFact(k, v))
+            }
+        }
+
+        // 执教履历：career_info（含胜平负/胜率）
+        val coachCareers = ArrayList<CoachCareerItem>()
+        val cArr = root.optJSONArray("career_info")
+        if (cArr != null) {
+            for (i in 0 until cArr.length()) {
+                val c = cArr.optJSONObject(i) ?: continue
+                val tn = c.optString("team_name").trim()
+                if (tn.isBlank()) continue
+                coachCareers.add(
+                    CoachCareerItem(
+                        teamId = c.optString("team_id"),
+                        teamName = tn,
+                        teamLogo = normalizeUrl(c.optString("team_logo")),
+                        startDate = c.optString("start_date"),
+                        endDate = c.optString("end_date"),
+                        role = c.optString("role").trim(),
+                        win = c.optString("win"),
+                        draw = c.optString("draw"),
+                        loss = c.optString("loss"),
+                        winRate = c.optString("win_rate")
+                    )
+                )
+            }
+        }
+
+        // 球员时期履历：player_career_info
+        val playerCareers = ArrayList<PlayerCareerItem>()
+        val pcArr = root.optJSONArray("player_career_info")
+        if (pcArr != null) {
+            for (i in 0 until pcArr.length()) {
+                val c = pcArr.optJSONObject(i) ?: continue
+                val tn = c.optString("team_name").trim()
+                if (tn.isBlank()) continue
+                playerCareers.add(
+                    PlayerCareerItem(
+                        teamId = c.optString("team_id"),
+                        teamName = tn,
+                        teamLogo = normalizeUrl(c.optString("team_logo")),
+                        startDate = c.optString("start_date"),
+                        endDate = c.optString("end_date")
+                    )
+                )
+            }
+        }
+
+        // 教练荣誉
+        val trainerHonors = ArrayList<TeamHonor>()
+        val hArr = root.optJSONArray("trainer_honor_info")
+        if (hArr != null) {
+            for (i in 0 until hArr.length()) {
+                val h = hArr.optJSONObject(i) ?: continue
+                val hn = h.optString("name").trim()
+                if (hn.isBlank()) continue
+                trainerHonors.add(TeamHonor(hn, h.optString("times", "1"), normalizeUrl(h.optString("logo"))))
+            }
+        }
+
+        return StaffDetail(
+            personId = personId,
+            name = name,
+            enName = enName,
+            avatar = avatar,
+            staffType = staffType,
+            facts = facts,
+            coachCareers = coachCareers,
+            playerCareers = playerCareers,
+            trainerHonors = trainerHonors
+        )
     }
 
     internal fun parseMatchBriefEvents(json: String): List<MatchBriefEvent> {
@@ -1637,6 +1915,110 @@ object DqdApi {
             page.items.sortedByDescending { it.showTime },
             RelatedNewsCursor(directNext = next, directMode = true)
         )
+    }
+
+    /**
+     * 官方圈子（group）ID。
+     *
+     * 球队 / 球员详情接口不直接给圈子 ID，但官方全局搜索 `type=group` 会返回对应圈子：
+     * - 巴塞罗那 → 17（巴塞罗那圈）
+     * - 雅各布-墨菲 → 6493
+     * 名称完全相等优先；其次取搜索排序第一项（简称「巴萨」「莱万」也命中正确圈子）。
+     */
+    suspend fun circleGroupId(name: String): String? = withContext(Dispatchers.IO) {
+        if (name.isBlank()) return@withContext null
+        val keyword = URLEncoder.encode(name.trim(), "UTF-8")
+        val body = runCatching {
+            get("https://api.dongqiudi.com/search?keywords=$keyword&type=group")
+        }.getOrNull() ?: return@withContext null
+        parseCircleGroupId(body, name.trim())
+    }
+
+    internal fun parseCircleGroupId(json: String, name: String): String? {
+        val groups = runCatching {
+            JSONObject(json).optJSONArray("groups")
+        }.getOrNull() ?: return null
+        val normalized = name.replace(Regex("\\s+"), "")
+        var first: String? = null
+        for (i in 0 until groups.length()) {
+            val g = groups.optJSONObject(i) ?: continue
+            val id = g.optString("id").ifBlank { g.optInt("id", 0).toString() }
+            if (id.isBlank() || id == "0") continue
+            if (first == null) first = id
+            val title = g.optString("title").replace(Regex("\\s+"), "")
+            if (title.equals(normalized, ignoreCase = true)) return id
+        }
+        return first
+    }
+
+    /**
+     * 官方圈子帖子列表：GET /groups/topic/all/{groupId}?order=reply&page={page}
+     * 返回的是用户发帖（用户名、时间、正文、回帖数），不是资讯流。
+     */
+    suspend fun circlePosts(groupId: String, page: Int = 1): CirclePostPage = withContext(Dispatchers.IO) {
+        if (groupId.isBlank()) return@withContext CirclePostPage(emptyList(), false)
+        val body = runCatching {
+            get("https://api.dongqiudi.com/groups/topic/all/$groupId?order=reply&page=$page")
+        }.getOrNull() ?: return@withContext CirclePostPage(emptyList(), false)
+        parseCirclePosts(body)
+    }
+
+    internal fun parseCirclePosts(json: String): CirclePostPage {
+        val root = runCatching { JSONObject(json) }.getOrNull()
+            ?: return CirclePostPage(emptyList(), false)
+        val outer = root.optJSONObject("data") ?: return CirclePostPage(emptyList(), false)
+        // 圈子不存在时官方会返回 code 200 + data.code 40401 + data.data 空数组
+        if (outer.optInt("code", 0) != 0) return CirclePostPage(emptyList(), false)
+        val items = ArrayList<CirclePost>()
+        val arr = outer.optJSONArray("data") ?: return CirclePostPage(emptyList(), false)
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optLong("id", 0L)
+            if (id <= 0L) continue
+            val author = o.optJSONObject("author")?.optString("username").orEmpty().ifBlank { "匿名球迷" }
+            val avatar = o.optJSONObject("author")?.optString("avatar").orEmpty()
+            val attachments = o.optJSONArray("attachments")
+            var image = ""
+            if (attachments != null) {
+                for (j in 0 until attachments.length()) {
+                    val a = attachments.optJSONObject(j) ?: continue
+                    image = a.optString("thumb").ifBlank { a.optString("url") }
+                    if (image.isNotBlank()) break
+                }
+            }
+            val replies = o.optString("total_replies").toIntOrNull()
+                ?: o.optInt("total_replies", 0)
+            val likes = o.optString("up").toIntOrNull() ?: o.optInt("up", 0)
+            items.add(
+                CirclePost(
+                    id = id,
+                    content = cleanCircleContent(o.optString("content").ifBlank { o.optString("title") }),
+                    author = author,
+                    avatar = avatar,
+                    createdAt = parseCircleTime(o.optString("created_at")),
+                    likes = likes,
+                    replies = replies,
+                    imageUrl = image
+                )
+            )
+        }
+        val current = outer.optString("current_page").toIntOrNull() ?: outer.optInt("current_page", 1)
+        val last = outer.optString("last_page").toIntOrNull() ?: outer.optInt("last_page", 1)
+        return CirclePostPage(items, current < last)
+    }
+
+    /** 圈子正文里的 {{p1}} 是图片占位符，列表里不展示 */
+    private fun cleanCircleContent(raw: String?): String =
+        (raw ?: "").replace(Regex("\\{\\{p\\d+\\}\\}"), "")
+            .replace(Regex("[ \\t]+"), " ")
+            .trim()
+
+    /** 官方 created_at 为北京时间字符串，设备时区即 +8 时直接解析 */
+    private fun parseCircleTime(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        return runCatching {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).parse(raw)?.time?.div(1000L) ?: 0L
+        }.getOrDefault(0L)
     }
 
     /**

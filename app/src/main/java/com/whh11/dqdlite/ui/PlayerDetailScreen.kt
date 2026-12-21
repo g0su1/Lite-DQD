@@ -1,5 +1,6 @@
 package com.whh11.dqdlite.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
@@ -43,12 +44,21 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
+import kotlin.math.roundToInt
 import coil.compose.AsyncImage
 import com.whh11.dqdlite.data.DqdApi
 import com.whh11.dqdlite.data.Match
@@ -220,7 +230,7 @@ fun PlayerDetailScreen(
                 .padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(22.dp)
         ) {
-            listOf("资料特点", "新闻", "赛程", "履历").forEachIndexed { idx, label ->
+            listOf("资料特点", "新闻", "赛程", "履历", "圈子").forEachIndexed { idx, label ->
                 val active = subTab == idx
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -250,13 +260,13 @@ fun PlayerDetailScreen(
         Box(
             Modifier
                 .fillMaxSize()
-                // 资料特点 / 新闻 / 赛程 / 履历，左右滑动切换
+                // 资料特点 / 新闻 / 赛程 / 履历 / 圈子，左右滑动切换
                 .then(
                     swipeToSwitchTab(
                         canPrev = subTab > 0,
-                        canNext = subTab < 3,
+                        canNext = subTab < 4,
                         onPrev = { subTab = (subTab - 1).coerceAtLeast(0) },
-                        onNext = { subTab = (subTab + 1).coerceAtMost(3) }
+                        onNext = { subTab = (subTab + 1).coerceAtMost(4) }
                     )
                 )
         ) {
@@ -280,7 +290,13 @@ fun PlayerDetailScreen(
                                 scheduleScrollOffset = off
                             }
                         )
-                        else -> PlayerCareerTab(pd, onOpenTeam)
+                        3 -> PlayerCareerTab(pd, onOpenTeam)
+                        else -> CircleFeedTab(
+                            entityId = personId,
+                            type = "person",
+                            title = pd.name,
+                            onOpenArticle = onOpenArticle
+                        )
                     }
                 }
             }
@@ -569,6 +585,11 @@ private fun PlayerCareerTab(pd: PlayerDetail, onOpenTeam: (String, String) -> Un
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (pd.marketValues.size >= 2) {
+            item {
+                MarketValueChart(pd.marketValues)
+            }
+        }
         if (pd.careers.isNotEmpty()) {
             item {
                 Column(
@@ -620,6 +641,34 @@ private fun PlayerCareerTab(pd: PlayerDetail, onOpenTeam: (String, String) -> Un
                 }
             }
         }
+        if (pd.currentInjuries.isNotEmpty()) {
+            item {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(DqdColors.Card)
+                        .padding(14.dp)
+                ) {
+                    Text("当前伤病", color = DqdColors.Red, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(10.dp))
+                    pd.currentInjuries.forEach { inj ->
+                        Row(Modifier.padding(vertical = 4.dp)) {
+                            Text(
+                                if (inj.dateUntil.isNotBlank()) "${inj.dateFrom}~${inj.dateUntil}" else inj.dateFrom,
+                                color = DqdColors.TextTertiary,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.width(126.dp)
+                            )
+                            Text(inj.injury, color = DqdColors.TextPrimary, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                            if (inj.days.isNotBlank()) {
+                                Text("${inj.days}天", color = DqdColors.Red, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (pd.injuries.isNotEmpty()) {
             item {
                 Column(
@@ -644,4 +693,114 @@ private fun PlayerCareerTab(pd: PlayerDetail, onOpenTeam: (String, String) -> Un
             }
         }
     }
+}
+
+/**
+ * 身价变化折线图：横轴时间、竖轴身价。
+ * 数据来自官方 person/detail 的 history_market_values（含德转身价）。
+ */
+@Composable
+private fun MarketValueChart(points: List<com.whh11.dqdlite.data.MarketValuePoint>) {
+    val maxLong = points.maxOf { it.value }
+    val minLong = points.minOf { it.value }
+    val maxV = maxLong.toFloat()
+    val minV = minLong.toFloat()
+    val span = (maxV - minV).coerceAtLeast(1f)
+    val chartColor = DqdColors.Primary
+    val gridColor = DqdColors.TextTertiary.copy(alpha = 0.3f)
+    val labelColor = DqdColors.TextTertiary
+    val textMeasurer = rememberTextMeasurer()
+    val axisStyle = TextStyle(color = labelColor, fontSize = 10.sp)
+    val axisLabels = listOf(
+        formatAxisValue(maxLong),
+        formatAxisValue(maxLong / 2 + minLong / 2),
+        formatAxisValue(minLong)
+    )
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(DqdColors.Card)
+            .padding(14.dp)
+    ) {
+        Text("身价变化", color = DqdColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "单位：欧元 · 数据来源：转会市场 · ${points.first().valueText} → ${points.last().valueText}",
+            color = labelColor,
+            fontSize = 11.sp
+        )
+        Spacer(Modifier.height(10.dp))
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(150.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            val padTop = 28f
+            val padBottom = 24f
+            val padLeft = 48f
+            val padRight = 8f
+            val drawH = h - padTop - padBottom
+            val xAt = { i: Int -> padLeft + (w - padLeft - padRight) * i / (points.size - 1).coerceAtLeast(1) }
+            val yAt = { v: Long -> padTop + drawH * (1f - (v.toFloat() - minV) / span) }
+
+            // 横向网格线 + 纵轴数值（最高 / 中间 / 最低）
+            for (r in 0..2) {
+                val y = padTop + drawH * r / 2f
+                drawLine(gridColor, Offset(padLeft, y), Offset(w - padRight, y), strokeWidth = 1f)
+                val label = axisLabels[r]
+                val measured = textMeasurer.measure(label, axisStyle)
+                drawText(
+                    textMeasurer,
+                    label,
+                    topLeft = Offset(0f, y - measured.size.height / 2f),
+                    style = axisStyle
+                )
+            }
+            // 折线
+            val path = Path().apply {
+                points.forEachIndexed { i, p ->
+                    val x = xAt(i)
+                    val y = yAt(p.value)
+                    if (i == 0) moveTo(x, y) else lineTo(x, y)
+                }
+            }
+            drawPath(path, chartColor, style = Stroke(width = 2.5f))
+            // 数据点
+            points.forEachIndexed { i, p ->
+                val x = xAt(i)
+                val y = yAt(p.value)
+                drawCircle(Color(0xFFFFFFFF), radius = 4f, center = Offset(x, y))
+                drawCircle(chartColor, radius = 3f, center = Offset(x, y))
+            }
+        }
+        // 日期标签（最多显示 5 个，均匀分布）
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 48.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            val step = (points.size - 1).coerceAtLeast(1)
+            val idxs = if (points.size <= 5) points.indices.toList()
+                       else (0..4).map { (it * step / 4).coerceIn(0, points.size - 1) }
+            idxs.forEach { i ->
+                Text(points[i].date.take(7), color = labelColor, fontSize = 9.sp)
+            }
+        }
+    }
+}
+
+/** 身价轴标签：100000 -> 10万，120000000 -> 1.2亿 */
+private fun formatAxisValue(value: Long): String {
+    if (value >= 100_000_000L) return "${formatAxisNumber(value / 100_000_000f)}亿"
+    if (value >= 10_000L) return "${formatAxisNumber(value / 10_000f)}万"
+    return value.toString()
+}
+
+private fun formatAxisNumber(value: Float): String {
+    if (value >= 10f) return value.roundToInt().toString()
+    return String.format(Locale.CHINA, "%.1f", value).trimEnd('0', '.')
 }

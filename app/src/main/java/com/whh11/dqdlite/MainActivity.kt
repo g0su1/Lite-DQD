@@ -51,6 +51,7 @@ import com.whh11.dqdlite.ui.NewsHomeTab
 import com.whh11.dqdlite.ui.PlayerDetailScreen
 import com.whh11.dqdlite.ui.ProfileSettingsScreen
 import com.whh11.dqdlite.ui.SearchScreen
+import com.whh11.dqdlite.ui.StaffDetailScreen
 import com.whh11.dqdlite.ui.TeamDetailScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -255,7 +256,24 @@ private fun DqdAppRoot() {
                     if (news.id > 0L) navController.navigate("article/${news.id}?title=${enc(news.title)}")
                     else navController.navigate("web?url=${enc(news.webUrl)}&title=${enc(news.title)}")
                 },
-                onOpenPlayer = { pid, pname -> navController.navigate("player/$pid?name=${enc(pname)}") }
+                onOpenPlayer = { pid, pname -> navController.navigate("player/$pid?name=${enc(pname)}") },
+                onOpenStaff = { pid, sname -> navController.navigate("staff/$pid?name=${enc(sname)}") }
+            )
+        }
+
+        composable(
+            route = "staff/{id}?name={name}",
+            arguments = listOf(
+                navArgument("id") { type = NavType.StringType },
+                navArgument("name") { type = NavType.StringType; defaultValue = "教练" }
+            )
+        ) { entry ->
+            val id = entry.arguments?.getString("id").orEmpty()
+            val name = dec(entry.arguments?.getString("name")).ifBlank { "教练" }
+            StaffDetailScreen(
+                personId = id,
+                fallbackName = name,
+                onBack = { navController.popBackStack() }
             )
         }
 

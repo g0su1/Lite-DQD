@@ -47,6 +47,23 @@ data class RelatedNewsPage(
     val cursor: RelatedNewsCursor
 )
 
+/** 圈子（官方 group）用户发帖——不是资讯，字段对齐 /groups/topic/all/{groupId} */
+data class CirclePost(
+    val id: Long,
+    val content: String,
+    val author: String,
+    val avatar: String,
+    val createdAt: Long,
+    val likes: Int,
+    val replies: Int,
+    val imageUrl: String
+)
+
+data class CirclePostPage(
+    val items: List<CirclePost>,
+    val hasMore: Boolean
+)
+
 sealed class ContentBlock {
     data class Heading(val text: String) : ContentBlock()
     data class Paragraph(val text: String) : ContentBlock()
@@ -347,11 +364,48 @@ data class PlayerTransferItem(
     val fee: String
 )
 
+/** 身价历史点：日期 + 身价（欧元数值）+ 展示文本 */
+data class MarketValuePoint(
+    val date: String,
+    val value: Long,
+    val valueText: String
+)
+
 data class PlayerInjuryItem(
     val injury: String,
     val dateFrom: String,
     val dateUntil: String,
-    val days: String
+    val days: String,
+    val isCurrent: Boolean = false,
+    val gamesMissed: String = "",
+    val teams: String = ""
+)
+
+/** 教练执教履历：球队 + 任期 + 战绩 */
+data class CoachCareerItem(
+    val teamId: String,
+    val teamName: String,
+    val teamLogo: String?,
+    val startDate: String,
+    val endDate: String,
+    val role: String,
+    val win: String,
+    val draw: String,
+    val loss: String,
+    val winRate: String
+)
+
+/** 教练/工作人员详情：档案 + 执教履历 + 球员时期履历 + 教练荣誉 */
+data class StaffDetail(
+    val personId: String,
+    val name: String,
+    val enName: String,
+    val avatar: String?,
+    val staffType: String,
+    val facts: List<TeamFact>,
+    val coachCareers: List<CoachCareerItem>,
+    val playerCareers: List<PlayerCareerItem>,
+    val trainerHonors: List<TeamHonor>
 )
 
 data class PlayerDetail(
@@ -367,7 +421,9 @@ data class PlayerDetail(
     val honors: List<TeamHonor>,
     val careers: List<PlayerCareerItem>,
     val transfers: List<PlayerTransferItem>,
-    val injuries: List<PlayerInjuryItem>
+    val injuries: List<PlayerInjuryItem>,
+    val currentInjuries: List<PlayerInjuryItem> = emptyList(),
+    val marketValues: List<MarketValuePoint> = emptyList()
 )
 
 data class MenuLeague(

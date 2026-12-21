@@ -124,6 +124,13 @@ object LocalStore {
         sp?.edit()?.putFloat("bottom_bar_alpha", clamped)?.apply()
     }
 
+    /** 缓存球队大名单原始 JSON：官方 team/member 分组返回不稳定，拿到教练组后持久补全 */
+    fun getCachedTeamMembers(teamId: String): String? = sp?.getString("team_members_$teamId", null)
+
+    fun cacheTeamMembers(teamId: String, rawJson: String) {
+        sp?.edit()?.putString("team_members_$teamId", rawJson)?.apply()
+    }
+
     /** 覆盖式设置被隐藏的赛事 */
     fun setHiddenLeagues(names: Set<String>) {
         val clean = names.filter { it.isNotBlank() }.toSet()
