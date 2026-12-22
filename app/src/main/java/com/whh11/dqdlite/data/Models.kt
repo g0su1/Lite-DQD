@@ -47,6 +47,15 @@ data class RelatedNewsPage(
     val cursor: RelatedNewsCursor
 )
 
+/** 圈子帖子图片：thumb 用于列表缩略，large 用于详情/全屏查看 */
+data class CircleImage(
+    val thumb: String,
+    val large: String
+) {
+    val displayUrl: String get() = thumb.ifBlank { large }
+    val fullUrl: String get() = large.ifBlank { thumb }
+}
+
 /** 圈子（官方 group）用户发帖——不是资讯，字段对齐 /groups/topic/all/{groupId} */
 data class CirclePost(
     val id: Long,
@@ -56,12 +65,48 @@ data class CirclePost(
     val createdAt: Long,
     val likes: Int,
     val replies: Int,
-    val imageUrl: String
-)
+    val imageUrl: String,
+    val images: List<CircleImage> = emptyList()
+) {
+    val allImages: List<CircleImage>
+        get() = images.ifEmpty {
+            if (imageUrl.isBlank()) emptyList() else listOf(CircleImage(imageUrl, imageUrl))
+        }
+}
 
 data class CirclePostPage(
     val items: List<CirclePost>,
     val hasMore: Boolean
+)
+
+/** 圈子帖子详情（/topics/{id}?from=m） */
+data class CirclePostDetail(
+    val id: String,
+    val content: String,
+    val author: String,
+    val avatar: String,
+    val createdAt: Long,
+    val likes: Int,
+    val replies: Int,
+    val groupName: String,
+    val images: List<CircleImage>
+)
+
+/** 圈子回帖（主楼或楼中楼） */
+data class CircleReply(
+    val id: String,
+    val content: String,
+    val author: String,
+    val avatar: String,
+    val createdAt: Long,
+    val likes: Int,
+    val replyCount: Int,
+    val isSubReply: Boolean = false
+)
+
+data class CircleReplyPage(
+    val replies: List<CircleReply>,
+    val total: Int
 )
 
 sealed class ContentBlock {
@@ -181,6 +226,13 @@ data class Match(
             startPlay.length >= 16 -> startPlay.substring(11, 16)
             timeUtc.length >= 5 -> timeUtc.take(5)
             else -> ""
+        }
+
+    /** 关注页等无日期分组头场景使用：MM-dd HH:mm */
+    val dateTimeLabel: String
+        get() = when {
+            dateGroup.length == 10 && timeLabel.isNotBlank() -> "${dateGroup.substring(5)} $timeLabel"
+            else -> timeLabel
         }
 
     val centreLabel: String

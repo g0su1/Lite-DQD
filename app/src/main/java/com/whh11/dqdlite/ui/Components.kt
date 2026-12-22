@@ -298,6 +298,8 @@ fun ImageViewerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // 独立窗口显式拦截返回：只关闭图片预览，不穿透到下层页面/导航栈
+        androidx.activity.compose.BackHandler(enabled = true, onBack = onDismiss)
         Box(
             Modifier
                 .fillMaxSize()

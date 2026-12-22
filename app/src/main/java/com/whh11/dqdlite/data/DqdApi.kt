@@ -1977,15 +1977,7 @@ object DqdApi {
             if (id <= 0L) continue
             val author = o.optJSONObject("author")?.optString("username").orEmpty().ifBlank { "匿名球迷" }
             val avatar = o.optJSONObject("author")?.optString("avatar").orEmpty()
-            val attachments = o.optJSONArray("attachments")
-            var image = ""
-            if (attachments != null) {
-                for (j in 0 until attachments.length()) {
-                    val a = attachments.optJSONObject(j) ?: continue
-                    image = a.optString("thumb").ifBlank { a.optString("url") }
-                    if (image.isNotBlank()) break
-                }
-            }
+            val images = parseCircleImages(o.optJSONArray("attachments"))
             val replies = o.optString("total_replies").toIntOrNull()
                 ?: o.optInt("total_replies", 0)
             val likes = o.optString("up").toIntOrNull() ?: o.optInt("up", 0)
@@ -1998,7 +1990,8 @@ object DqdApi {
                     createdAt = parseCircleTime(o.optString("created_at")),
                     likes = likes,
                     replies = replies,
-                    imageUrl = image
+                    imageUrl = images.firstOrNull()?.displayUrl.orEmpty(),
+                    images = images
                 )
             )
         }
@@ -2019,6 +2012,114 @@ object DqdApi {
         return runCatching {
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).parse(raw)?.time?.div(1000L) ?: 0L
         }.getOrDefault(0L)
+    }
+
+    private fun jsonText(o: JSONObject, key: String): String =
+        if (o.isNull(key)) "" else o.optString(key).trim()
+
+    /** 圈子附件：仅保留图片，thumb 用于列表缩略，large/url 用于全屏查看 */
+    private fun parseCircleImages(arr: JSONArray?): List<CircleImage> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<CircleImage>()
+        for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            val mime = jsonText(a, "mime")
+            if (mime.isNotBlank() && !mime.startsWith("image/")) continue
+            val url = jsonText(a, "url")
+            val thumb = jsonText(a, "thumb")
+            val large = jsonText(a, "large")
+            val display = thumb.ifBlank { url }.ifBlank { large }
+            val full = large.ifBlank { url }.ifBlank { thumb }
+            if (display.isBlank() && full.isBlank()) continue
+            out.add(CircleImage(thumb = display, large = full))
+        }
+        return out
+    }
+
+    /** 圈子帖子详情：GET /topics/{topicId}?from=m */
+    suspend fun circlePostDetail(topicId: String): CirclePostDetail? = withContext(Dispatchers.IO) {
+        if (topicId.isBlank()) return@withContext null
+        val body = runCatching { get("https://api.dongqiudi.com/topics/$topicId?from=m") }.getOrNull()
+            ?: return@withContext null
+        parseCirclePostDetail(body)
+    }
+
+    internal fun parseCirclePostDetail(json: String): CirclePostDetail? {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        val id = jsonText(root, "id")
+        if (id.isBlank() || id == "0") return null
+        val author = root.optJSONObject("author") ?: JSONObject()
+        return CirclePostDetail(
+            id = id,
+            content = cleanCircleContent(jsonText(root, "content").ifBlank { jsonText(root, "title") }),
+            author = jsonText(author, "username").ifBlank { "匿名球迷" },
+            avatar = jsonText(author, "avatar"),
+            createdAt = parseCircleTime(jsonText(root, "created_at")),
+            likes = jsonText(root, "up").toIntOrNull() ?: root.optInt("up", 0),
+            replies = jsonText(root, "total_replies").toIntOrNull() ?: root.optInt("total_replies", 0),
+            groupName = root.optJSONObject("group")?.let { jsonText(it, "title") }.orEmpty(),
+            images = parseCircleImages(root.optJSONArray("attachments"))
+        )
+    }
+
+    /** 主楼回帖：GET /v3/group/reply/getMainList */
+    suspend fun circleReplies(topicId: String): CircleReplyPage = withContext(Dispatchers.IO) {
+        if (topicId.isBlank()) return@withContext CircleReplyPage(emptyList(), 0)
+        val body = runCatching {
+            get("https://api.dongqiudi.com/v3/group/reply/getMainList?topic_id=$topicId&sort=default&size=50&from=m")
+        }.getOrNull() ?: return@withContext CircleReplyPage(emptyList(), 0)
+        parseCircleReplies(body)
+    }
+
+    /** 楼中楼回复：GET /v3/group/reply/getDetail?reply_id= */
+    suspend fun circleSubReplies(replyId: String): CircleReplyPage = withContext(Dispatchers.IO) {
+        if (replyId.isBlank()) return@withContext CircleReplyPage(emptyList(), 0)
+        val body = runCatching {
+            get("https://api.dongqiudi.com/v3/group/reply/getDetail?reply_id=$replyId&from=m")
+        }.getOrNull() ?: return@withContext CircleReplyPage(emptyList(), 0)
+        parseCircleReplies(body)
+    }
+
+    internal fun parseCircleReplies(json: String): CircleReplyPage {
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return CircleReplyPage(emptyList(), 0)
+        if (root.optInt("code", 0) != 0) return CircleReplyPage(emptyList(), 0)
+        val data = root.optJSONObject("data") ?: return CircleReplyPage(emptyList(), 0)
+        val users = HashMap<String, Pair<String, String>>()
+        val userArr = data.optJSONArray("user_list")
+        if (userArr != null) {
+            for (i in 0 until userArr.length()) {
+                val u = userArr.optJSONObject(i) ?: continue
+                val uid = jsonText(u, "id")
+                if (uid.isBlank()) continue
+                users[uid] = jsonText(u, "username").ifBlank { "匿名球迷" } to jsonText(u, "avatar")
+            }
+        }
+        val arr = data.optJSONArray("reply_list") ?: return CircleReplyPage(emptyList(), 0)
+        val out = ArrayList<CircleReply>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = jsonText(o, "id")
+            if (id.isBlank()) continue
+            val uid = jsonText(o, "user_id")
+            val user = users[uid]
+            val replyId = jsonText(o, "reply_id")
+            out.add(
+                CircleReply(
+                    id = id,
+                    content = cleanCircleContent(jsonText(o, "content")),
+                    author = user?.first ?: "匿名球迷",
+                    avatar = user?.second.orEmpty(),
+                    createdAt = parseCircleTime(jsonText(o, "created_at")),
+                    likes = jsonText(o, "up").toIntOrNull() ?: o.optInt("up", 0),
+                    replyCount = jsonText(o, "reply_total").toIntOrNull() ?: o.optInt("reply_total", 0),
+                    isSubReply = replyId.isNotBlank() && replyId != "0"
+                )
+            )
+        }
+        val total = jsonText(data, "comment_total").toIntOrNull()
+            ?: jsonText(data, "reply_total").toIntOrNull()
+            ?: out.size
+        return CircleReplyPage(out, total)
     }
 
     /**

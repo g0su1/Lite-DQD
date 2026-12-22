@@ -45,6 +45,7 @@ import com.whh11.dqdlite.data.DqdApi
 import com.whh11.dqdlite.data.FollowedTeam
 import com.whh11.dqdlite.data.LocalStore
 import com.whh11.dqdlite.data.Match
+import com.whh11.dqdlite.data.MatchBriefEvent
 import com.whh11.dqdlite.data.MatchTime
 import com.whh11.dqdlite.data.News
 import com.whh11.dqdlite.data.SportCategory
@@ -99,6 +100,9 @@ fun FollowTab(
 
     var teamMatches by remember { mutableStateOf<List<Match>>(emptyList()) }
     var teamNews by remember { mutableStateOf<List<News>>(emptyList()) }
+    // 比赛概要（进球/点球/红黄牌），按 matchId 索引，与比赛页保持一致
+    var briefEvents by remember { mutableStateOf<Map<String, List<MatchBriefEvent>>>(emptyMap()) }
+    var loadedBriefIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(true) }
     var matchVisibleCount by remember { mutableIntStateOf(5) } // 近期赛程默认展示 5 场，点「更多」再展开 5 场
 
@@ -134,6 +138,18 @@ fun FollowTab(
             .distinctBy { if (it.id > 0) it.id.toString() else it.title }
             .sortedByDescending { it.showTime }
         loading = false
+    }
+
+    // 关注页近期比赛同样展示比赛概要：仅拉已完赛/进行中的场次，分批并发避免阻塞首屏
+    LaunchedEffect(teamMatches) {
+        val candidates = teamMatches.filter { it.isPlayed || it.isLive }.map { it.id }.distinct().take(30)
+        val todo = candidates - loadedBriefIds
+        if (todo.isEmpty()) return@LaunchedEffect
+        for (chunk in todo.chunked(6)) {
+            val part = runCatching { DqdApi.matchesBriefEvents(chunk) }.getOrDefault(emptyMap())
+            briefEvents = briefEvents + part
+            loadedBriefIds = loadedBriefIds + chunk.toSet()
+        }
     }
 
     Column(
@@ -283,7 +299,12 @@ fun FollowTab(
                 }
                 val visibleMatches = teamMatches.take(matchVisibleCount)
                 itemsIndexed(visibleMatches, key = { i, m -> "tm_${m.id}_$i" }) { _, m ->
-                    DqdMatchRow(match = m, onClick = { onOpenMatch(m.id) })
+                    DqdMatchRow(
+                        match = m,
+                        brief = briefEvents[m.id].orEmpty(),
+                        showDate = true,
+                        onClick = { onOpenMatch(m.id) }
+                    )
                     HorizontalDivider(
                         Modifier
                             .background(DqdColors.Card)

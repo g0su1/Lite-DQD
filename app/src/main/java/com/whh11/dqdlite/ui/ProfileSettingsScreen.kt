@@ -1,5 +1,8 @@
 package com.whh11.dqdlite.ui
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,17 +35,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.whh11.dqdlite.data.ConfigBackup
 import com.whh11.dqdlite.data.LocalStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 import com.whh11.dqdlite.data.SavedArticle
 import com.whh11.dqdlite.data.ThemeMode
@@ -330,6 +343,104 @@ fun ProfileSettingsScreen(
                 }
 
                 item {
+                    val backupTime by LocalStore.backupTime.collectAsState()
+                    val context = LocalContext.current
+                    val scope = rememberCoroutineScope()
+                    var busy by remember { mutableStateOf(false) }
+                    val backupPicker = rememberLauncherForActivityResult(
+                        ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri == null) return@rememberLauncherForActivityResult
+                        busy = true
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) { LocalStore.restoreFromBackupUri(uri) }
+                            busy = false
+                            Toast.makeText(
+                                context,
+                                if (ok) "已从所选文件恢复配置" else "恢复失败：文件不是有效的配置备份",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(DqdColors.Card)
+                            .padding(14.dp)
+                    ) {
+                        Text("配置本地备份", color = DqdColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "外观设置、关注球队、主队、收藏与历史会自动备份到公共下载目录；卸载重装后首次启动自动恢复。",
+                            color = DqdColors.TextTertiary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            if (backupTime > 0L) "最近备份：${formatBackupTime(backupTime)}" else "尚未生成备份",
+                            color = DqdColors.TextSecondary,
+                            fontSize = 12.5.sp
+                        )
+                        Text(
+                            "备份位置：${ConfigBackup.DISPLAY_PATH}",
+                            color = DqdColors.TextTertiary,
+                            fontSize = 11.5.sp
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DqdColors.Primary)
+                                    .clickable(enabled = !busy) {
+                                        busy = true
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) { LocalStore.backupNow() }
+                                            busy = false
+                                            Toast.makeText(
+                                                context,
+                                                if (ok) "配置已备份到本地" else "备份失败，请检查存储权限",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("立即备份", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DqdColors.SurfaceHigh)
+                                    .clickable(enabled = !busy) {
+                                        busy = true
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) { LocalStore.restoreFromBackup() }
+                                            busy = false
+                                            if (ok) {
+                                                Toast.makeText(context, "已从本地备份恢复配置", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                // 重装后系统可能收回旧备份的自动读取权限，改走系统文件选择器兜底
+                                                Toast.makeText(context, "请选择下载目录里的 dqd_lite_config.json", Toast.LENGTH_SHORT).show()
+                                                backupPicker.launch(arrayOf("*/*"))
+                                            }
+                                        }
+                                    }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("从备份恢复", color = DqdColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+
+                item {
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -412,3 +523,6 @@ private fun SavedArticleList(
         }
     }
 }
+
+private fun formatBackupTime(millis: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(millis))

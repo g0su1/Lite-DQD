@@ -50,7 +50,7 @@ class DqdApiLiveTest {
         assertTrue("Expected menu groups", menu.isNotEmpty())
         val epl = menu.first().leagues.first()
         val standings = DqdApi.standings(epl.standingUrl)
-        assertTrue("Expected EPL standings", standings.isNotEmpty())
+        assertTrue("Expected EPL standings", standings.rows.isNotEmpty())
         val subTabs = DqdApi.rankingSubTabs(epl.personRankUrl)
         assertTrue("Expected scorer & assist tabs", subTabs.size >= 2)
         val players = DqdApi.personRanking(subTabs[1].url)
@@ -67,6 +67,26 @@ class DqdApiLiveTest {
         assertTrue("Expected stats or analysis", detail.stats.isNotEmpty() || detail.analysis != null)
         if (detail.stats.isNotEmpty()) {
             assertTrue("Stat values should not be empty", detail.stats.first().valueA.isNotBlank())
+        }
+    }
+
+    @Test
+    fun testLiveCircleDetailAndReplies() = runBlocking {
+        val page = DqdApi.circlePosts("17", 1)
+        assertTrue("Expected circle posts", page.items.isNotEmpty())
+        val post = page.items.firstOrNull { it.replies > 0 } ?: page.items.first()
+        val detail = DqdApi.circlePostDetail(post.id.toString())
+        assertNotNull("Expected circle post detail", detail)
+        val d = detail!!
+        assertTrue("Expected content or images", d.content.isNotBlank() || d.images.isNotEmpty())
+        val replies = DqdApi.circleReplies(post.id.toString())
+        if (post.replies > 0) {
+            assertTrue("Expected circle replies", replies.replies.isNotEmpty())
+            val withSub = replies.replies.firstOrNull { it.replyCount > 0 }
+            if (withSub != null) {
+                val sub = DqdApi.circleSubReplies(withSub.id)
+                assertTrue("Expected sub replies", sub.replies.isNotEmpty())
+            }
         }
     }
 

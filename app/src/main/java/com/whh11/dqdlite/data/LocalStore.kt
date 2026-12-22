@@ -2,11 +2,14 @@ package com.whh11.dqdlite.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"),
@@ -16,7 +19,28 @@ enum class ThemeMode(val label: String) {
 
 object LocalStore {
     private const val PREF_NAME = "dqd_lite_v3"
+    private const val BACKUP_TIME_KEY = "backup_time"
     private var sp: SharedPreferences? = null
+    private var appContext: Context? = null
+
+    // 配置变更后延迟合并写入本地备份文件，避免拖动滑杆时每帧都写盘
+    private val backupHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val backupExecutor by lazy { Executors.newSingleThreadExecutor() }
+    private val backupTask = Runnable {
+        val ctx = appContext ?: return@Runnable
+        val json = buildSnapshot() ?: return@Runnable
+        backupExecutor.execute {
+            val ok = ConfigBackup.write(ctx, json)
+            if (ok) {
+                val now = System.currentTimeMillis()
+                sp?.edit()?.putLong(BACKUP_TIME_KEY, now)?.apply()
+                backupHandler.post { _backupTime.value = now }
+            }
+        }
+    }
+
+    private val _backupTime = MutableStateFlow(0L)
+    val backupTime: StateFlow<Long> = _backupTime.asStateFlow()
 
     private val _themeMode = MutableStateFlow(ThemeMode.SYSTEM)
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
@@ -64,8 +88,18 @@ object LocalStore {
     val history: StateFlow<List<SavedArticle>> = _history.asStateFlow()
 
     fun init(context: Context) {
+        appContext = context.applicationContext
         val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         sp = prefs
+        // 全新安装（卸载后重装 / 清数据后首次启动）：本地配置为空，尝试从公共下载目录的备份恢复
+        if (prefs.all.isEmpty()) {
+            val raw = runCatching { ConfigBackup.read(context) }.getOrNull()
+            restoreSnapshotInto(prefs, raw)
+        }
+        loadAll(prefs)
+    }
+
+    private fun loadAll(prefs: SharedPreferences) {
         _themeMode.value = runCatching {
             ThemeMode.valueOf(prefs.getString("theme_mode", ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
         }.getOrDefault(ThemeMode.SYSTEM)
@@ -89,32 +123,141 @@ object LocalStore {
         _followedTeams.value = loadTeams(prefs.getString("followed_teams", null))
         _favorites.value = loadArticles(prefs.getString("favorites", null))
         _history.value = loadArticles(prefs.getString("history", null))
+        _backupTime.value = prefs.getLong(BACKUP_TIME_KEY, 0L)
+    }
+
+    /**
+     * 把所有会改动配置的入口统一走这里：写入 SharedPreferences 后延迟刷新本地备份文件。
+     */
+    private fun scheduleBackup() {
+        backupHandler.removeCallbacks(backupTask)
+        backupHandler.postDelayed(backupTask, 600L)
+    }
+
+    private fun buildSnapshot(): String? {
+        val prefs = sp ?: return null
+        return runCatching {
+            val values = JSONObject()
+            prefs.all.forEach { (key, value) ->
+                if (key.startsWith("team_members_") || key.startsWith("backup_")) return@forEach
+                val o = JSONObject()
+                when (value) {
+                    is String -> { o.put("t", "s"); o.put("v", value) }
+                    is Boolean -> { o.put("t", "b"); o.put("v", value) }
+                    is Float -> { o.put("t", "f"); o.put("v", value.toDouble()) }
+                    is Int -> { o.put("t", "i"); o.put("v", value) }
+                    is Long -> { o.put("t", "l"); o.put("v", value) }
+                    is Set<*> -> {
+                        o.put("t", "set")
+                        o.put("v", JSONArray(value.filterIsInstance<String>()))
+                    }
+                    else -> return@forEach
+                }
+                values.put(key, o)
+            }
+            JSONObject()
+                .put("schema", 1)
+                .put("saved_at", System.currentTimeMillis())
+                .put("values", values)
+                .toString()
+        }.getOrNull()
+    }
+
+    private fun restoreSnapshotInto(prefs: SharedPreferences, raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return false
+        val values = root.optJSONObject("values") ?: return false
+        val editor = prefs.edit()
+        values.keys().forEach { key ->
+            if (key.startsWith("team_members_") || key.startsWith("backup_")) return@forEach
+            val o = values.optJSONObject(key) ?: return@forEach
+            when (o.optString("t")) {
+                "s" -> editor.putString(key, o.optString("v"))
+                "b" -> editor.putBoolean(key, o.optBoolean("v"))
+                "f" -> editor.putFloat(key, o.optDouble("v").toFloat())
+                "i" -> editor.putInt(key, o.optInt("v"))
+                "l" -> editor.putLong(key, o.optLong("v"))
+                "set" -> {
+                    val arr = o.optJSONArray("v")
+                    val set = (0 until (arr?.length() ?: 0))
+                        .mapNotNull { arr?.optString(it) }
+                        .toSet()
+                    editor.putStringSet(key, set)
+                }
+            }
+        }
+        editor.apply()
+        return true
+    }
+
+    /** 设置页「立即备份」：同步写一次备份文件，返回是否成功 */
+    fun backupNow(): Boolean {
+        val ctx = appContext ?: return false
+        val json = buildSnapshot() ?: return false
+        val ok = ConfigBackup.write(ctx, json)
+        if (ok) {
+            val now = System.currentTimeMillis()
+            sp?.edit()?.putLong(BACKUP_TIME_KEY, now)?.apply()
+            _backupTime.value = now
+        }
+        return ok
+    }
+
+    /** 设置页「从备份恢复」：读取公共下载目录备份，回填配置并刷新所有内存状态 */
+    fun restoreFromBackup(): Boolean {
+        val prefs = sp ?: return false
+        val ctx = appContext ?: return false
+        val raw = runCatching { ConfigBackup.read(ctx) }.getOrNull() ?: return false
+        return applyRestoredJson(prefs, raw)
+    }
+
+    /** 设置页通过系统文件选择器选中的备份文件恢复（重装后 MediaStore 归属失效时的兜底） */
+    fun restoreFromBackupUri(uri: android.net.Uri): Boolean {
+        val prefs = sp ?: return false
+        val ctx = appContext ?: return false
+        val raw = runCatching {
+            ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+        }.getOrNull() ?: return false
+        return applyRestoredJson(prefs, raw)
+    }
+
+    private fun applyRestoredJson(prefs: SharedPreferences, raw: String): Boolean {
+        if (!restoreSnapshotInto(prefs, raw)) return false
+        prefs.edit().remove(BACKUP_TIME_KEY).apply()
+        loadAll(prefs)
+        scheduleBackup()
+        return true
     }
 
     fun setThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
         sp?.edit()?.putString("theme_mode", mode.name)?.apply()
+        scheduleBackup()
     }
 
     fun setAmoled(enabled: Boolean) {
         _amoled.value = enabled
         sp?.edit()?.putBoolean("amoled", enabled)?.apply()
+        scheduleBackup()
     }
 
     fun setPureMode(enabled: Boolean) {
         _pureMode.value = enabled
         sp?.edit()?.putBoolean("pure_mode", enabled)?.apply()
+        scheduleBackup()
     }
 
     fun setShowFocusMatches(enabled: Boolean) {
         _showFocusMatches.value = enabled
         sp?.edit()?.putBoolean("show_focus_matches", enabled)?.apply()
+        scheduleBackup()
     }
 
     fun setFontScale(scale: Float) {
         val clamped = scale.coerceIn(0.85f, 1.3f)
         _fontScale.value = clamped
         sp?.edit()?.putFloat("font_scale", clamped)?.apply()
+        scheduleBackup()
     }
 
     /** 底栏胶囊不透明度：0.35 很透，1.0 完全不透明 */
@@ -122,6 +265,7 @@ object LocalStore {
         val clamped = alpha.coerceIn(0.35f, 1.0f)
         _bottomBarAlpha.value = clamped
         sp?.edit()?.putFloat("bottom_bar_alpha", clamped)?.apply()
+        scheduleBackup()
     }
 
     /** 缓存球队大名单原始 JSON：官方 team/member 分组返回不稳定，拿到教练组后持久补全 */
@@ -136,6 +280,7 @@ object LocalStore {
         val clean = names.filter { it.isNotBlank() }.toSet()
         _hiddenLeagues.value = clean
         sp?.edit()?.putString("hidden_leagues", JSONArray(clean.toList()).toString())?.apply()
+        scheduleBackup()
     }
 
     /** 单个赛事显示/隐藏切换 */
@@ -150,6 +295,7 @@ object LocalStore {
         val clean = ids.filter { it.isNotBlank() }.distinct()
         _leagueOrder.value = clean
         sp?.edit()?.putString("league_order", JSONArray(clean).toString())?.apply()
+        scheduleBackup()
     }
 
     /** 设为第一主队：已存在则移到首位，否则加入首位 */
@@ -175,6 +321,7 @@ object LocalStore {
         _primaryTeamIds.value = ids
         _primaryTeamId.value = ids.firstOrNull().orEmpty()
         sp?.edit()?.putString("primary_team_ids", JSONArray(ids).toString())?.apply()
+        scheduleBackup()
     }
 
     private fun loadPrimaryIds(raw: String?): List<String> {
@@ -256,6 +403,7 @@ object LocalStore {
     fun clearHistory() {
         _history.value = emptyList()
         sp?.edit()?.remove("history")?.apply()
+        scheduleBackup()
     }
 
     /**
@@ -284,6 +432,7 @@ object LocalStore {
             })
         }
         sp?.edit()?.putString("followed_teams", arr.toString())?.apply()
+        scheduleBackup()
     }
 
     /** 旧版本内置了几支 id/logo 错误的球队（巴萨=斯洛文尼亚等），按名称纠偏。 */
@@ -329,6 +478,7 @@ object LocalStore {
             })
         }
         sp?.edit()?.putString(key, arr.toString())?.apply()
+        scheduleBackup()
     }
 
     private fun loadArticles(raw: String?): List<SavedArticle> {

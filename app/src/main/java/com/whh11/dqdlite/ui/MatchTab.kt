@@ -344,6 +344,7 @@ fun DqdMatchRow(
     starA: TeamStar = TeamStar.NONE,
     starB: TeamStar = TeamStar.NONE,
     brief: List<com.whh11.dqdlite.data.MatchBriefEvent> = emptyList(),
+    showDate: Boolean = false,
     onClick: () -> Unit
 ) {
     val compColor = remember(match.competitionColor) {
@@ -374,7 +375,7 @@ fun DqdMatchRow(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                match.timeLabel,
+                if (showDate) match.dateTimeLabel else match.timeLabel,
                 color = DqdColors.TextTertiary,
                 fontSize = 11.sp
             )
