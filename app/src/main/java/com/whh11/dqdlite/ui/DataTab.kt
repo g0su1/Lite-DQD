@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -48,7 +49,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +72,7 @@ import com.whh11.dqdlite.data.RankSubTab
 import com.whh11.dqdlite.data.StandingRow
 import com.whh11.dqdlite.data.StandingTable
 import com.whh11.dqdlite.data.StandingZone
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
 /**
@@ -87,19 +91,28 @@ fun DataTab(
     var menuLoading by remember { mutableStateOf(true) }
     var menuError by remember { mutableStateOf<String?>(null) }
 
-    var selectedGroupIdx by remember { mutableIntStateOf(0) }
+    var selectedGroupIdx by rememberSaveable { mutableIntStateOf(0) }
     var selectedLeague by remember { mutableStateOf<MenuLeague?>(null) }
+    // 联赛 id 用 rememberSaveable 持久化：NavHost 进入球队详情会销毁本页组合，
+    // 返回后按 id 恢复原来的联赛，而不是回到默认第一项（数据页首页）
+    var savedLeagueId by rememberSaveable { mutableStateOf("") }
     var showLeaguePicker by remember { mutableStateOf(false) }
 
     // 0 = 积分榜, 1 = 球员榜
-    var mainDimension by remember { mutableIntStateOf(0) }
+    var mainDimension by rememberSaveable { mutableIntStateOf(0) }
     var standings by remember { mutableStateOf(StandingTable()) }
     var rankSubTabs by remember { mutableStateOf<List<RankSubTab>>(emptyList()) }
-    var selectedRankSubIdx by remember { mutableIntStateOf(0) }
+    var selectedRankSubIdx by rememberSaveable { mutableIntStateOf(0) }
     var playerRows by remember { mutableStateOf<List<PlayerRankRow>>(emptyList()) }
 
     var contentLoading by remember { mutableStateOf(false) }
     var contentError by remember { mutableStateOf<String?>(null) }
+
+    // 列表滚动位置：返回后定位到离开前该联赛的当前球队位置
+    var standingsScrollIndex by rememberSaveable { mutableIntStateOf(0) }
+    var standingsScrollOffset by rememberSaveable { mutableIntStateOf(0) }
+    var rankingScrollIndex by rememberSaveable { mutableIntStateOf(0) }
+    var rankingScrollOffset by rememberSaveable { mutableIntStateOf(0) }
 
     suspend fun loadMenu() {
         menuLoading = true
@@ -108,9 +121,12 @@ fun DataTab(
             .onSuccess { groups ->
                 menuGroups = groups
                 if (selectedLeague == null) {
-                    // 标签栏排第一的赛事即默认展示
+                    // 从球队详情返回时按保存的 id 恢复原联赛；否则展示标签栏第一项
                     val all = groups.firstOrNull()?.leagues.orEmpty()
-                    selectedLeague = tabLeaguesOf(all, LocalStore.leagueOrder.value).firstOrNull()
+                    val tabs = tabLeaguesOf(all, LocalStore.leagueOrder.value)
+                    selectedLeague = if (savedLeagueId.isNotBlank())
+                        all.firstOrNull { it.id == savedLeagueId } ?: tabs.firstOrNull()
+                    else tabs.firstOrNull()
                 }
             }
             .onFailure { menuError = it.message ?: "无法加载赛事目录" }
@@ -172,6 +188,61 @@ fun DataTab(
     val leagueRowState = rememberLazyListState()
     LaunchedEffect(selectedIdx) {
         if (selectedIdx >= 0) runCatching { leagueRowState.animateScrollToItem(selectedIdx) }
+    }
+
+    // 积分榜/球员榜列表状态提升到这里：页面重建后用保存的 index/offset 恢复离开前的位置
+    val standingsListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = standingsScrollIndex,
+        initialFirstVisibleItemScrollOffset = standingsScrollOffset
+    )
+    val rankingListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = rankingScrollIndex,
+        initialFirstVisibleItemScrollOffset = rankingScrollOffset
+    )
+    val standingsRestored = remember { mutableStateOf(false) }
+    val rankingRestored = remember { mutableStateOf(false) }
+    var lastObservedLeagueId by remember { mutableStateOf<String?>(null) }
+
+    // 滚动时记录位置
+    LaunchedEffect(standingsListState) {
+        snapshotFlow { standingsListState.firstVisibleItemIndex to standingsListState.firstVisibleItemScrollOffset }
+            .collect { (i, o) -> standingsScrollIndex = i; standingsScrollOffset = o }
+    }
+    LaunchedEffect(rankingListState) {
+        snapshotFlow { rankingListState.firstVisibleItemIndex to rankingListState.firstVisibleItemScrollOffset }
+            .collect { (i, o) -> rankingScrollIndex = i; rankingScrollOffset = o }
+    }
+    // 数据就绪后一次性恢复离开前的滚动位置（页面重建时 restored 为 false）
+    LaunchedEffect(standings, standingsScrollIndex) {
+        if (!standingsRestored.value && standings.rows.isNotEmpty() && standingsScrollIndex > 0) {
+            standingsRestored.value = true
+            runCatching { standingsListState.scrollToItem(standingsScrollIndex, standingsScrollOffset) }
+        }
+    }
+    LaunchedEffect(playerRows, rankingScrollIndex) {
+        if (!rankingRestored.value && playerRows.isNotEmpty() && rankingScrollIndex > 0) {
+            rankingRestored.value = true
+            runCatching { rankingListState.scrollToItem(rankingScrollIndex, rankingScrollOffset) }
+        }
+    }
+
+    // 联赛切换/返回时同步记住联赛 id；用户主动切换联赛时归零滚动位置
+    LaunchedEffect(selectedLeague?.id) {
+        val id = selectedLeague?.id
+        if (id != null) savedLeagueId = id
+        if (lastObservedLeagueId == null) {
+            // 首次组合（含从详情返回恢复）：不归零，让数据加载后恢复保存位置
+            lastObservedLeagueId = id
+        } else if (lastObservedLeagueId != id) {
+            // 同一页面内用户主动切换联赛：从头展示
+            lastObservedLeagueId = id
+            standingsScrollIndex = 0; standingsScrollOffset = 0
+            rankingScrollIndex = 0; rankingScrollOffset = 0
+            standingsRestored.value = true
+            rankingRestored.value = true
+            runCatching { standingsListState.scrollToItem(0) }
+            runCatching { rankingListState.scrollToItem(0) }
+        }
     }
 
 
@@ -443,11 +514,23 @@ fun DataTab(
                     selectedLeague = null
                     selectedLeague = lg
                 })
-                mainDimension == 0 -> StandingsTable(standings, onOpenTeam)
+                mainDimension == 0 -> StandingsTable(
+                    table = standings,
+                    listState = standingsListState,
+                    onClickTeam = { tid, tname ->
+                        // 记录点开球队时的滚动位置，返回后可精确回到该球队所在处
+                        standingsScrollIndex = standingsListState.firstVisibleItemIndex
+                        standingsScrollOffset = standingsListState.firstVisibleItemScrollOffset
+                        onOpenTeam(tid, tname)
+                    }
+                )
                 else -> PlayerRankingTable(
                     rows = playerRows,
                     statHeader = rankSubTabs.getOrNull(selectedRankSubIdx)?.name ?: "数据",
+                    listState = rankingListState,
                     onClickPlayer = { p ->
+                        rankingScrollIndex = rankingListState.firstVisibleItemIndex
+                        rankingScrollOffset = rankingListState.firstVisibleItemScrollOffset
                         if (p.playerId.isNotBlank()) onOpenPlayer(p.playerId, p.playerName)
                         else if (p.teamId.isNotBlank()) onOpenTeam(p.teamId, p.teamName)
                     }
@@ -573,6 +656,7 @@ fun DataTab(
 @Composable
 private fun StandingsTable(
     table: StandingTable,
+    listState: LazyListState,
     onClickTeam: (teamId: String, teamName: String) -> Unit
 ) {
     val rows = table.rows
@@ -582,6 +666,7 @@ private fun StandingsTable(
     }
     val grouped = remember(rows) { rows.groupBy { it.groupTitle } }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 92.dp)
     ) {
@@ -732,6 +817,7 @@ private fun StandingsTable(
 private fun PlayerRankingTable(
     rows: List<PlayerRankRow>,
     statHeader: String,
+    listState: LazyListState,
     onClickPlayer: (PlayerRankRow) -> Unit
 ) {
     if (rows.isEmpty()) {
@@ -739,6 +825,7 @@ private fun PlayerRankingTable(
         return
     }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 92.dp)
     ) {
