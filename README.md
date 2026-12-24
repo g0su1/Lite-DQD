@@ -5,7 +5,11 @@
 
 ---
 
-## ✨ v3.0 ~ v3.1 核心特性
+当前版本：**3.10.0**（versionCode 55，arm64-v8a）
+
+---
+
+## ✨ 核心特性
 
 ### 1. 原味视觉与高定阅读体验
 - **懂球帝球场绿主场美学**：延续经典球场绿（`#16B13A`）+ 纯白卡片轻盈排版，同时提供**中性深色**与 **AMOLED 纯黑（`#000000`）** 独立开关。
@@ -39,15 +43,35 @@
 - **网络与解析**：OkHttp 4.12 + Jsoup 1.18（仅用于清洗正文 HTML 段落）+ 原生 `org.json`
 - **图片与动图**：Coil 2.7 + `coil-gif`（支持 Android 9+ `ImageDecoder` 与低版本 `GifDecoder`）
 - **本地存储**：SharedPreferences + Kotlin `StateFlow` 响应式持久化
-- **测试与构建**：JUnit4 联网接口单元测试（`DqdApiLiveTest`）+ Gradle 8.9 + Kotlin 2.0.21
+- **测试与构建**：JUnit4 联网接口单元测试（`DqdApiLiveTest`）+ Gradle 9.8.1 + AGP 9.4.1 + Kotlin 2.4.20 + Compose BOM 2025.07.00
 
 ---
 
-## 📦 下载与安装
+## 📦 下载与构建
 
-- **最新正式版 (v3.1.0)**：[DqdLite-v3.1.0.apk](https://github.com/whh110112/Lite-DQD/releases/download/v3.1.0/DqdLite-v3.1.0.apk)
-- **全部版本发布页**：[GitHub Releases](https://github.com/whh110112/Lite-DQD/releases)
-- **系统要求**：Android 8.0 (API 26) 及以上，目标 SDK 35
+- **全部版本发布页**：[GitHub Releases](https://github.com/g0su1/Lite-DQD/releases)
+- **系统要求**：Android 8.0 (API 26) 及以上，目标 SDK 37，仅 arm64-v8a
+
+统一构建环境：JDK 17、Android SDK Platform 37、Gradle 9.8.1（wrapper 已内置）。
+
+```bash
+export JAVA_HOME=/path/to/jdk17
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
+```
+
+---
+
+## 📝 最近版本变更
+
+| 版本 | 变更内容 |
+|---|---|
+| 3.10.0 (55) | 基础依赖统一升级：Gradle 9.8.1、AGP 9.4.1、Kotlin 2.4.20、Compose BOM 2025.07.00、SDK 37；迁移 AGP 9 内置 Kotlin；中版本升级 |
+| 3.9.6 (54) | 修复数据页返回时联赛选择与滚动位置丢失 |
+| 3.9.5 | 圈子图片/回帖、关注页日期与概要展示、配置持久化与备份 |
+| 3.9.4 | 圈子改为官方发帖流、身价图纵轴优化、大名单/履历增强 |
+| 3.9.2 | 首页焦点赛事可开关、比赛页最新一场置顶 |
 
 ---
 
