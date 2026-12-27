@@ -3,7 +3,6 @@ package com.whh11.dqdlite.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,7 +67,6 @@ import com.whh11.dqdlite.data.PlayerDetail
 import com.whh11.dqdlite.data.PlayerMatchEvent
 import com.whh11.dqdlite.data.PlayerMatchRating
 import com.whh11.dqdlite.data.RelatedNewsCursor
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -449,23 +447,26 @@ private fun PlayerScheduleTab(
         EmptyBox(if (teamName.isBlank()) "暂无所属球队赛程" else "暂无 $teamName 的本赛季赛程")
         return
     }
-    // 与比赛页/球队页一致：由早到晚正序，最近完赛一场默认落在屏幕中部
+    // 与比赛页/球队页一致：由早到晚正序。
+    // 默认展示最近 3 场完赛：锚点取倒数第 3 场完赛并置顶，避免最新一场因带概要（评分/事件）变高后太靠下。
     val ordered = remember(schedule) { MatchTime.orderAscending(schedule) }
-    val anchorIndex = remember(ordered) { MatchTime.anchorIndexOf(ordered) }
+    val anchorIndex = remember(ordered) {
+        val lastPlayed = ordered.indexOfLast { it.isPlayed }
+        if (lastPlayed >= 0) (lastPlayed - 2).coerceAtLeast(0)
+        else ordered.indexOfFirst { !it.isPlayed }.takeIf { it >= 0 } ?: 0
+    }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = savedScrollIndex.coerceAtLeast(0),
         initialFirstVisibleItemScrollOffset = savedScrollOffset.coerceAtLeast(0)
     )
     LaunchedEffect(anchorIndex, ordered.size) {
         if (ordered.isEmpty()) return@LaunchedEffect
-        // 从比赛详情返回：已有有效滚动位置就恢复，不再强制锚点居中
+        // 从比赛详情返回：已有有效滚动位置就恢复；否则把最近 3 场完赛的第一场置顶
         if (savedScrollIndex in 0 until ordered.size) {
             listState.scrollToItem(savedScrollIndex, savedScrollOffset)
             return@LaunchedEffect
         }
         listState.scrollToItem(anchorIndex)
-        val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }.first { it > 0 }
-        listState.scrollBy(-viewport / 2f)
     }
     // 滚动时保存位置，返回后据此恢复
     LaunchedEffect(listState) {

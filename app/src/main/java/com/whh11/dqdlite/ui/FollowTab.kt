@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -52,8 +53,8 @@ import com.whh11.dqdlite.data.SportCategory
 import kotlinx.coroutines.async
 
 /**
- * 全赛季赛程 → 「近期赛程」列表：
- * 先放最近 3 场已结束的比赛（由近到远，便于看近期战绩），再接未开始的比赛（由近到远）。
+ * 全赛季赛程 → 「近期赛程」列表（顺序与赛事页一致：由早到晚正序）：
+ * 先放最近 3 场已结束的比赛（时间正序），再接未开始的比赛（时间正序）。
  */
 private fun arrangeSchedule(raw: List<Match>): List<Match> {
     if (raw.isEmpty()) return emptyList()
@@ -61,9 +62,9 @@ private fun arrangeSchedule(raw: List<Match>): List<Match> {
     val now = MatchTime.nowText()
     val valid = raw.filter { it.startPlay.isNotBlank() }
     if (valid.isEmpty()) return raw
-    val past = valid.filter { it.startPlay <= now }.sortedByDescending { it.startPlay }
+    val past = valid.filter { it.startPlay <= now }.sortedBy { it.startPlay }.takeLast(3)
     val future = valid.filter { it.startPlay > now }.sortedBy { it.startPlay }
-    return (past.take(3) + future).distinctBy { it.id }
+    return (past + future).distinctBy { it.id }
 }
 
 /**
@@ -223,7 +224,19 @@ fun FollowTab(
             return
         }
 
+        val listState = rememberLazyListState()
+        // 与赛事页一致：正序列表中默认把最新一场完赛的比赛置顶显示
+        LaunchedEffect(currentTeam?.teamId, teamMatches, loading) {
+            if (loading) return@LaunchedEffect
+            val latestPlayed = teamMatches.indexOfLast { it.isPlayed }
+            if (latestPlayed >= 0 && latestPlayed < matchVisibleCount) {
+                // 2 = 球队卡（index 0）+ "近期赛程"标题（index 1）
+                listState.scrollToItem(2 + latestPlayed)
+            }
+        }
+
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 92.dp)
         ) {

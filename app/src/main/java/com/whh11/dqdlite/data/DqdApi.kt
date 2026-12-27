@@ -587,6 +587,7 @@ object DqdApi {
         if (teamA.isBlank() || teamB.isBlank()) return null
         val matchId = o.optString("match_id").ifBlank { o.optString("relate_id") }
         if (matchId.isBlank()) return null
+        val statusRaw = o.optString("status")
         return Match(
             id = matchId,
             teamAId = o.optString("team_A_id"),
@@ -599,8 +600,14 @@ object DqdApi {
             scoreB = o.optString("fs_B"),
             halfScoreA = o.optString("hts_A"),
             halfScoreB = o.optString("hts_B"),
-            status = o.optString("status"),
-            period = o.optString("minute_period"),
+            status = statusRaw,
+            // 进行中：把 "1H/2H" 换成具体分钟（67' / 45+2'）；篮球节次显示 "第二节 07:47"
+            period = livePeriodLabel(
+                statusRaw,
+                o.optString("minute"),
+                o.optString("minute_period"),
+                o.optString("minute_extra")
+            ),
             competition = o.optString("competition_name").ifBlank { o.optString("competition").ifBlank { fallbackCat } },
             competitionColor = o.optString("competition_color").takeIf { it.startsWith("#") },
             // 官方时间字段是 UTC 裸字符串，统一 +8 换成北京时间再往上层传
@@ -610,6 +617,42 @@ object DqdApi {
             timeUtc = MatchTime.toBeijing(o.optString("time_utc")),
             category = fallbackCat
         )
+    }
+
+    /**
+     * 进行中比赛的显示文案。
+     *
+     * 官方接口的 `minute_period` 对足球返回 "1H"/"2H"（上下半场缩写，难懂），
+     * 这里改用 `minute`（已进行分钟）+ `minute_extra` 显示到分钟，如 "67'" / "45+2'"；
+     * 中场显示 "中场"，篮球等按节次显示 "第二节 07:47"。非进行中保持原 minute_period。
+     */
+    internal fun livePeriodLabel(
+        status: String,
+        minute: String,
+        minutePeriod: String,
+        minuteExtra: String = ""
+    ): String {
+        val playing = status.equals("Playing", ignoreCase = true) || status.equals("Live", ignoreCase = true)
+        val p = minutePeriod.trim()
+        if (!playing) return p
+        val m = minute.trim()
+        val extra = minuteExtra.trim().trimStart('+')
+        // 篮球/其他按节计时：minute 是 mm:ss 倒计时，整段保留
+        if (p.contains("节")) return if (m.isNotBlank()) "$p $m" else p
+        if (p.equals("HT", ignoreCase = true) || p == "中场") return "中场"
+        // 足球：minute 为已进行分钟（"67" / "67'" / "45+2"）
+        val found = Regex("""^(\d+)(?:\+(\d+))?'?$""").find(m)
+        if (found != null) {
+            val base = found.groupValues[1]
+            val plus = found.groupValues[2].ifBlank { extra }
+            val label = if (plus.isNotBlank()) "$base+$plus'" else "$base'"
+            return when {
+                p.isBlank() || p.equals("FT", true) || p.equals("1H", true) || p.equals("2H", true) -> label
+                else -> "$p $label"
+            }
+        }
+        if (p.isNotBlank() && !p.equals("FT", true)) return p
+        return if (m.isNotBlank()) m else "进行中"
     }
 
     /** 5. 原生比赛详情（并发拉取赛况/技术统计 + 首发阵型/替补 + 赛前前瞻） */
